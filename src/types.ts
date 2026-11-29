@@ -183,6 +183,23 @@ export interface StoreConfig {
   companyLegalName: string;
   gstin: string;
   storeAddress: string;
+  hideDigitalPassSection?: boolean;
+  pdfSimpleLayout?: boolean;
+  hideCoursesSection?: boolean;
+}
+
+export interface SiteErrorReport {
+  id: string;
+  source: 'cbt_empty_test' | 'cbt_load_error' | 'runtime_crash' | 'network_error' | 'general';
+  title: string;
+  message: string;
+  testId?: string;
+  testTitle?: string;
+  userEmail?: string;
+  path?: string;
+  stack?: string;
+  createdAt: string;
+  resolved?: boolean;
 }
 
 export interface CartItem {

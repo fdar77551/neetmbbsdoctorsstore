@@ -98,6 +98,13 @@ import {
 } from '../lib/storage';
 import { NEET_PASS_TIERS, NEET_SUBJECTS, NEET_MATERIAL_CATEGORIES, calculatePassExpiry } from '../lib/neetPassData';
 import { resolveImageUrl } from '../lib/storage';
+import {
+  SiteErrorReport,
+  getStoredErrorReports,
+  fetchSiteErrorReports,
+  clearAllErrorReports,
+  resolveErrorReport
+} from '../lib/errorReporter';
 import { BookMockup3D } from './BookMockup3D';
 import { downloadInvoicePdf, downloadCombinedInvoicesPdf, sendBatchInvoicesToTelegram } from '../lib/pdfInvoice';
 import { AdminMockTestManager } from './AdminMockTestManager';
@@ -577,12 +584,53 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return () => window.removeEventListener('neetmbbs_support_updated', handleSupportUpdate);
   }, []);
 
+  const [siteErrorReports, setSiteErrorReports] = useState<SiteErrorReport[]>(() => getStoredErrorReports());
+  const [isRefreshingErrors, setIsRefreshingErrors] = useState(false);
+
   useEffect(() => {
     setStoreConfig(getStoredStoreConfig());
     const handleConfigUpdate = () => setStoreConfig(getStoredStoreConfig());
     window.addEventListener('neetmbbs_store_config_updated', handleConfigUpdate);
     return () => window.removeEventListener('neetmbbs_store_config_updated', handleConfigUpdate);
   }, []);
+
+  useEffect(() => {
+    fetchSiteErrorReports().then((reports) => setSiteErrorReports(reports)).catch(() => {});
+    const handleReportsUpdate = () => setSiteErrorReports(getStoredErrorReports());
+    window.addEventListener('neetmbbs_error_reports_updated', handleReportsUpdate);
+    return () => window.removeEventListener('neetmbbs_error_reports_updated', handleReportsUpdate);
+  }, []);
+
+  const handleToggleStoreVisibility = (
+    key: 'hideDigitalPassSection' | 'pdfSimpleLayout' | 'hideCoursesSection',
+    label: string
+  ) => {
+    const nextValue = !Boolean(storeConfig[key]);
+    const updated: StoreConfig = { ...storeConfig, [key]: nextValue };
+    setStoreConfig(updated);
+    saveStoredStoreConfig(updated);
+    fetch('https://ncertify-neet-master-tests-default-rtdb.firebaseio.com/config/store_settings.json', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(updated)
+    }).catch(() => {});
+    setStoreConfigFeedback(
+      `${label}: ${nextValue ? 'ENABLED' : 'DISABLED'} — saved & synced live across all users!`
+    );
+    setTimeout(() => setStoreConfigFeedback(null), 4000);
+  };
+
+  const handleRefreshErrorReports = async () => {
+    setIsRefreshingErrors(true);
+    try {
+      const latest = await fetchSiteErrorReports();
+      setSiteErrorReports(latest);
+    } finally {
+      setIsRefreshingErrors(false);
+    }
+  };
+
+  const unresolvedErrorCount = siteErrorReports.filter((r) => !r.resolved).length;
 
   useEffect(() => {
     // Automatically fetch and synchronize latest Cloudflare R2 credentials from server
@@ -1609,6 +1657,32 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Unresolved Site / CBT Error Alert Banner */}
+      {unresolvedErrorCount > 0 && (
+        <div className="p-3 bg-rose-50 border-2 border-rose-200 rounded-2xl flex flex-wrap items-center justify-between gap-2 shadow-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs font-black text-rose-900">
+                {unresolvedErrorCount} Site / CBT Error {unresolvedErrorCount === 1 ? 'Alert' : 'Alerts'} Reported
+              </p>
+              <p className="text-[11px] text-rose-700 truncate">
+                Latest: {siteErrorReports.find((r) => !r.resolved)?.title} — {siteErrorReports.find((r) => !r.resolved)?.message}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAdminTab('settings')}
+            className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl cursor-pointer shrink-0"
+          >
+            Inspect Alerts →
+          </button>
+        </div>
+      )}
 
       {/* Global Background AI Parsing Feedback Banner */}
       {saveJobFeedback && (
@@ -5248,6 +5322,212 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           )}
 
           <form onSubmit={handleSaveStoreConfig} className="space-y-4">
+            {/* Card 0A: Storefront Visibility & Simple PDF Store Layout */}
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border-2 border-indigo-200/80 space-y-3.5 shadow-2xs">
+              <div className="flex items-center gap-2.5 pb-2.5 border-b border-slate-100">
+                <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <Sliders className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-black text-slate-900">Storefront Visibility & Simple PDF Store Layout</h4>
+                  <p className="text-[11px] text-slate-500">
+                    Instantly hide unused sections or switch PDFs to a simple Physical-Books-style store. Changes sync live immediately.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                {/* Toggle 1: Hide Digital Pass Section */}
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-black text-slate-900">Hide Digital Pass Plans (Monthly / Yearly)</span>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${storeConfig.hideDigitalPassSection ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'}`}>
+                        {storeConfig.hideDigitalPassSection ? 'HIDDEN' : 'VISIBLE'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Hides monthly/yearly NEET Pass subscription banners, Header &quot;NEET Pass&quot; link, and Profile Pass row so students are not confused.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(storeConfig.hideDigitalPassSection)}
+                    onClick={() => handleToggleStoreVisibility('hideDigitalPassSection', 'Hide Digital Pass Plans')}
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      storeConfig.hideDigitalPassSection ? 'bg-indigo-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                        storeConfig.hideDigitalPassSection ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Toggle 2: Simple PDF Layout (Like Physical Books) */}
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-black text-slate-900">Simple PDF Store Layout (Like Physical Books)</span>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${storeConfig.pdfSimpleLayout ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'}`}>
+                        {storeConfig.pdfSimpleLayout ? 'ACTIVE' : 'PASS PORTAL'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Displays each PDF as a clean card with Price or FREE. Users simply buy a paid PDF (or tap FREE) and get direct Download &amp; Read buttons immediately.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(storeConfig.pdfSimpleLayout)}
+                    onClick={() => handleToggleStoreVisibility('pdfSimpleLayout', 'Simple PDF Store Layout')}
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      storeConfig.pdfSimpleLayout ? 'bg-emerald-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                        storeConfig.pdfSimpleLayout ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {/* Toggle 3: Hide Courses Section */}
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-black text-slate-900">Hide Courses Section (NEET Full Course)</span>
+                      <span className={`text-[10px] font-black px-2 py-0.5 rounded-md ${storeConfig.hideCoursesSection ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'}`}>
+                        {storeConfig.hideCoursesSection ? 'HIDDEN' : 'VISIBLE'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Completely hides the NEET Full Course card on Home and Profile menu whenever courses are not being sold.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(storeConfig.hideCoursesSection)}
+                    onClick={() => handleToggleStoreVisibility('hideCoursesSection', 'Hide Courses Section')}
+                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      storeConfig.hideCoursesSection ? 'bg-indigo-600' : 'bg-slate-300'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                        storeConfig.hideCoursesSection ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Card 0B: Site & CBT Auto-Reported Error Alerts */}
+            <div className="bg-white p-4 sm:p-5 rounded-2xl border border-rose-200/90 space-y-3 shadow-2xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+                <div className="flex items-center gap-2.5">
+                  <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${unresolvedErrorCount > 0 ? 'bg-rose-600 text-white' : 'bg-emerald-100 text-emerald-700'}`}>
+                    <AlertTriangle className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h4 className="text-sm font-black text-slate-900">
+                      Site &amp; CBT Error Alerts ({siteErrorReports.length})
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Automatically reported whenever a student encounters an empty test, loading timeout, or screen error.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRefreshErrorReports}
+                    disabled={isRefreshingErrors}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingErrors ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                  {siteErrorReports.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearAllErrorReports();
+                        setSiteErrorReports([]);
+                      }}
+                      className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs rounded-xl cursor-pointer"
+                    >
+                      Clear All
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {siteErrorReports.length === 0 ? (
+                <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-center">
+                  <p className="text-xs font-bold text-emerald-800">All clear — no site or CBT errors reported.</p>
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {siteErrorReports.map((rep) => (
+                    <div
+                      key={rep.id}
+                      className={`p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-start justify-between gap-2 ${
+                        rep.resolved
+                          ? 'bg-slate-50 border-slate-200 opacity-70'
+                          : 'bg-rose-50/60 border-rose-200'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase ${
+                            rep.category === 'cbt_empty_test'
+                              ? 'bg-amber-100 text-amber-800'
+                              : rep.category === 'cbt_load_error'
+                              ? 'bg-orange-100 text-orange-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}>
+                            {(rep.category || 'error').replace(/_/g, ' ')}
+                          </span>
+                          <span className="font-black text-slate-900">{rep.title}</span>
+                          {rep.resolved && (
+                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
+                              Resolved
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-700 break-words">{rep.message}</p>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-500">
+                          {rep.testTitle && <span>Test: <strong className="text-slate-700">{rep.testTitle}</strong></span>}
+                          {rep.userEmail && <span>User: {rep.userEmail}</span>}
+                          <span>{new Date(rep.timestamp).toLocaleString('en-IN')}</span>
+                        </div>
+                      </div>
+                      {!rep.resolved && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            resolveErrorReport(rep.id);
+                            setSiteErrorReports(getStoredErrorReports());
+                          }}
+                          className="px-3 py-1.5 bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer self-start"
+                        >
+                          Mark Resolved
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* Card 1: Support Contact Channels (Emails & Phones) */}
             <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4 shadow-2xs">
               <div className="flex items-center gap-2 pb-2 border-b border-slate-100">

@@ -2845,7 +2845,94 @@ app.post("/api/db/config", async (req, res) => {
     };
     saveDatabase(db);
     syncToFirebaseRTDB("config/store_config", db.settings.storeConfig).catch(e => console.warn(e));
+    syncToFirebaseRTDB("config/store_settings", db.settings.storeConfig).catch(e => console.warn(e));
     return res.json({ success: true, config: db.settings.storeConfig });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Alias used by storage.ts saveStoredStoreConfig & visibility toggles
+app.get("/api/db/store-config", async (_req, res) => {
+  try {
+    const db = loadDatabase();
+    return res.json({ success: true, config: db.settings?.storeConfig || null });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/db/store-config", async (req, res) => {
+  try {
+    if (!req.body || typeof req.body !== "object") {
+      return res.status(400).json({ success: false, error: "Invalid store config payload" });
+    }
+    const db = loadDatabase();
+    if (!db.settings) db.settings = {};
+    db.settings.storeConfig = {
+      ...(db.settings.storeConfig || {}),
+      ...req.body
+    };
+    saveDatabase(db);
+    syncToFirebaseRTDB("config/store_settings", db.settings.storeConfig).catch(e => console.warn(e));
+    return res.json({ success: true, config: db.settings.storeConfig });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// SITE & CBT AUTO-REPORTED ERROR ALERTS FOR ADMIN
+app.get("/api/admin/error-reports", async (_req, res) => {
+  try {
+    const db = loadDatabase();
+    const reports = Array.isArray(db.settings?.errorReports) ? db.settings.errorReports : [];
+    return res.json({ success: true, reports });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/admin/error-reports", async (req, res) => {
+  try {
+    const body = req.body;
+    if (!body || typeof body !== "object") {
+      return res.status(400).json({ success: false, error: "Invalid error report payload" });
+    }
+    const db = loadDatabase();
+    if (!db.settings) db.settings = {};
+    const existing = Array.isArray(db.settings.errorReports) ? db.settings.errorReports : [];
+    const report = {
+      id: String(body.id || `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).slice(0, 80),
+      category: String(body.category || body.type || "runtime_crash").slice(0, 40),
+      title: String(body.title || "Site Error").slice(0, 160),
+      message: String(body.message || "Unexpected error").slice(0, 600),
+      details: body.details ? String(body.details).slice(0, 1500) : undefined,
+      testId: body.testId ? String(body.testId).slice(0, 100) : undefined,
+      testTitle: body.testTitle ? String(body.testTitle).slice(0, 160) : undefined,
+      screen: body.screen ? String(body.screen).slice(0, 200) : undefined,
+      url: body.url ? String(body.url).slice(0, 300) : undefined,
+      userEmail: body.userEmail ? String(body.userEmail).slice(0, 120) : undefined,
+      timestamp: String(body.timestamp || new Date().toISOString()).slice(0, 50),
+      resolved: Boolean(body.resolved)
+    };
+    const next = [report, ...existing.filter((r: any) => r?.id !== report.id)].slice(0, 50);
+    db.settings.errorReports = next;
+    saveDatabase(db);
+    syncToFirebaseRTDB("config/error_reports", next).catch(e => console.warn(e));
+    return res.json({ success: true, report, total: next.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete("/api/admin/error-reports", async (_req, res) => {
+  try {
+    const db = loadDatabase();
+    if (!db.settings) db.settings = {};
+    db.settings.errorReports = [];
+    saveDatabase(db);
+    syncToFirebaseRTDB("config/error_reports", []).catch(e => console.warn(e));
+    return res.json({ success: true, reports: [] });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }

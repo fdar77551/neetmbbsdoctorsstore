@@ -8,52 +8,88 @@ const DB_VERSION = 2;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
-export function openDatabase(): Promise<IDBDatabase> {
+export function openDatabase(timeoutMs = 2500): Promise<IDBDatabase> {
   if (typeof window === 'undefined' || !window.indexedDB) {
     return Promise.reject(new Error('IndexedDB not supported in this environment'));
   }
 
   if (!dbPromise) {
     dbPromise = new Promise((resolve, reject) => {
-      const request = window.indexedDB.open(DB_NAME, DB_VERSION);
-
-      request.onupgradeneeded = (event) => {
-        const db = (event.target as IDBOpenDBRequest).result;
-
-        // Store for tests metadata
-        if (!db.objectStoreNames.contains('mock_tests')) {
-          db.createObjectStore('mock_tests', { keyPath: 'id' });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          dbPromise = null;
+          reject(new Error('IndexedDB open timed out'));
         }
+      }, timeoutMs);
 
-        // Store for test questions (keyed by testId)
-        if (!db.objectStoreNames.contains('mock_questions')) {
-          db.createObjectStore('mock_questions', { keyPath: 'testId' });
+      try {
+        const request = window.indexedDB.open(DB_NAME, DB_VERSION);
+
+        request.onupgradeneeded = (event) => {
+          const db = (event.target as IDBOpenDBRequest).result;
+
+          // Store for tests metadata
+          if (!db.objectStoreNames.contains('mock_tests')) {
+            db.createObjectStore('mock_tests', { keyPath: 'id' });
+          }
+
+          // Store for test questions (keyed by testId)
+          if (!db.objectStoreNames.contains('mock_questions')) {
+            db.createObjectStore('mock_questions', { keyPath: 'testId' });
+          }
+
+          // Store for background PDF AI parsing jobs
+          if (!db.objectStoreNames.contains('pdf_parse_jobs')) {
+            db.createObjectStore('pdf_parse_jobs', { keyPath: 'jobId' });
+          }
+
+          // Store for high-res rendered PDF pages for instant diagram recropping
+          if (!db.objectStoreNames.contains('pdf_page_cache')) {
+            db.createObjectStore('pdf_page_cache', { keyPath: 'pageKey' });
+          }
+
+          // Key-Value fallback store
+          if (!db.objectStoreNames.contains('key_val')) {
+            db.createObjectStore('key_val', { keyPath: 'key' });
+          }
+        };
+
+        request.onsuccess = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(request.result);
+          }
+        };
+
+        request.onblocked = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            dbPromise = null;
+            reject(new Error('IndexedDB open blocked by another tab'));
+          }
+        };
+
+        request.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            dbPromise = null;
+            console.error('IndexedDB open error:', request.error);
+            reject(request.error);
+          }
+        };
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          dbPromise = null;
+          reject(err);
         }
-
-        // Store for background PDF AI parsing jobs
-        if (!db.objectStoreNames.contains('pdf_parse_jobs')) {
-          db.createObjectStore('pdf_parse_jobs', { keyPath: 'jobId' });
-        }
-
-        // Store for high-res rendered PDF pages for instant diagram recropping
-        if (!db.objectStoreNames.contains('pdf_page_cache')) {
-          db.createObjectStore('pdf_page_cache', { keyPath: 'pageKey' });
-        }
-
-        // Key-Value fallback store
-        if (!db.objectStoreNames.contains('key_val')) {
-          db.createObjectStore('key_val', { keyPath: 'key' });
-        }
-      };
-
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-
-      request.onerror = () => {
-        console.error('IndexedDB open error:', request.error);
-        reject(request.error);
-      };
+      }
     });
   }
 
@@ -87,24 +123,47 @@ export async function idbSaveQuestions(testId: string, questions: MockQuestion[]
   }
 }
 
-export async function idbGetQuestions(testId: string): Promise<MockQuestion[]> {
+export async function idbGetQuestions(testId: string, timeoutMs = 2500): Promise<MockQuestion[]> {
   if (typeof window === 'undefined' || !window.indexedDB) return [];
   try {
-    const db = await openDatabase();
-    return new Promise((resolve) => {
-      const tx = db.transaction('mock_questions', 'readonly');
-      const store = tx.objectStore('mock_questions');
-      const req = store.get(testId);
-      req.onsuccess = () => {
-        if (req.result && Array.isArray(req.result.questions)) {
-          resolve(req.result.questions);
-        } else {
+    const db = await openDatabase(timeoutMs);
+    return await new Promise<MockQuestion[]>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
           resolve([]);
         }
-      };
-      req.onerror = () => {
-        resolve([]);
-      };
+      }, timeoutMs);
+      try {
+        const tx = db.transaction('mock_questions', 'readonly');
+        const store = tx.objectStore('mock_questions');
+        const req = store.get(testId);
+        req.onsuccess = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (req.result && Array.isArray(req.result.questions)) {
+              resolve(req.result.questions);
+            } else {
+              resolve([]);
+            }
+          }
+        };
+        req.onerror = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve([]);
+          }
+        };
+      } catch {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve([]);
+        }
+      }
     });
   } catch (err) {
     return [];

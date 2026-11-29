@@ -15,8 +15,12 @@ import {
   Maximize2,
   Minimize2,
   HelpCircle,
-  Sparkles
+  Sparkles,
+  ArrowLeft,
+  RefreshCw,
+  ShieldAlert
 } from 'lucide-react';
+import { reportSiteError } from '../lib/errorReporter';
 import { MockTest, MockQuestion, MockTestAttempt, MockSubject } from '../types';
 import { 
   saveStoredMockAttempt, 
@@ -62,60 +66,152 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
     return getStoredMockQuestions(test.id);
   });
   const [isLoadingQuestions, setIsLoadingQuestions] = useState<boolean>(() => questions.length === 0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadAttempt, setReloadAttempt] = useState<number>(0);
+  const [autoReturnSeconds, setAutoReturnSeconds] = useState<number | null>(null);
+  const hasReportedIssueRef = useRef<boolean>(false);
 
   // Reactive question synchronization & loader for IndexedDB / Cloudflare D1 / Firebase
+  // Protected by a hard 10-second watchdog timeout so the CBT screen can NEVER hang forever.
   useEffect(() => {
     let isCancelled = false;
+    hasReportedIssueRef.current = false;
 
-    // Listen for storage updates
     const handleUpdate = (e: any) => {
       const updatedTestId = e?.detail?.testId;
       if (!updatedTestId || updatedTestId === test.id) {
         const fresh = getStoredMockQuestions(test.id);
         if (fresh.length > 0 && !isCancelled) {
           setQuestions(fresh);
+          setLoadError(null);
           setIsLoadingQuestions(false);
+          setAutoReturnSeconds(null);
         }
       }
     };
     window.addEventListener('neetmbbs_mock_questions_updated', handleUpdate);
 
-    // If initial questions were empty, actively fetch from IndexedDB and all sources
-    if (questions.length === 0) {
-      (async () => {
-        try {
-          // 1. Try IndexedDB
-          const fromIdb = await idbGetQuestions(test.id);
-          if (fromIdb && fromIdb.length > 0 && !isCancelled) {
-            setQuestions(fromIdb);
-            setIsLoadingQuestions(false);
-            return;
-          }
+    if (questions.length > 0) {
+      setIsLoadingQuestions(false);
+      setLoadError(null);
+      return () => {
+        isCancelled = true;
+        window.removeEventListener('neetmbbs_mock_questions_updated', handleUpdate);
+      };
+    }
 
-          // 2. Try universal sources (Cloudflare D1 / Firebase RTDB)
-          const fromRemote = await fetchMockQuestionsFromAnySource(test.id);
-          if (fromRemote && fromRemote.length > 0 && !isCancelled) {
-            setQuestions(fromRemote);
-            setIsLoadingQuestions(false);
-            return;
-          }
-        } catch (e) {
-          console.warn('Questions fetch error in CBT:', e);
-        } finally {
-          if (!isCancelled) {
-            setIsLoadingQuestions(false);
+    setIsLoadingQuestions(true);
+    setLoadError(null);
+    setAutoReturnSeconds(null);
+
+    // Master 10-second safety timeout so student is never stuck on "Preparing NEET CBT Environment..."
+    const watchdogTimer = setTimeout(() => {
+      if (!isCancelled) {
+        setLoadError('Loading questions timed out. Please check your connection or try again.');
+        setIsLoadingQuestions(false);
+        if (!hasReportedIssueRef.current) {
+          hasReportedIssueRef.current = true;
+          reportSiteError({
+            category: 'cbt_load_error',
+            title: `CBT Timeout: ${test.title}`,
+            message: `Preparing NEET CBT Environment timed out after 10s for test "${test.title}".`,
+            testId: test.id,
+            testTitle: test.title,
+            screen: 'mock-test-cbt',
+            userEmail: userProfile?.email
+          });
+        }
+      }
+    }, 10000);
+
+    (async () => {
+      try {
+        // 1. Try IndexedDB (2s timeout built in)
+        const fromIdb = await idbGetQuestions(test.id, 2000);
+        if (fromIdb && fromIdb.length > 0 && !isCancelled) {
+          clearTimeout(watchdogTimer);
+          setQuestions(fromIdb);
+          setLoadError(null);
+          setIsLoadingQuestions(false);
+          return;
+        }
+
+        // 2. Try universal sources (Server DB -> Cloudflare D1 & Firebase RTDB with 4.5s timeouts)
+        const fromRemote = await fetchMockQuestionsFromAnySource(test.id);
+        if (fromRemote && fromRemote.length > 0 && !isCancelled) {
+          clearTimeout(watchdogTimer);
+          setQuestions(fromRemote);
+          setLoadError(null);
+          setIsLoadingQuestions(false);
+          return;
+        }
+
+        // 3. Confirmed empty test (0 questions across every source)
+        if (!isCancelled) {
+          clearTimeout(watchdogTimer);
+          setIsLoadingQuestions(false);
+          if (!hasReportedIssueRef.current) {
+            hasReportedIssueRef.current = true;
+            reportSiteError({
+              category: 'cbt_empty_test',
+              title: `Empty Mock Test: ${test.title}`,
+              message: `Test "${test.title}" has 0 questions available across IndexedDB, Server, D1, and Firebase.`,
+              testId: test.id,
+              testTitle: test.title,
+              screen: 'mock-test-cbt',
+              userEmail: userProfile?.email
+            });
           }
         }
-      })();
-    } else {
-      setIsLoadingQuestions(false);
-    }
+      } catch (e: any) {
+        if (!isCancelled) {
+          clearTimeout(watchdogTimer);
+          const msg = e?.message || 'Unable to load test questions right now.';
+          setLoadError(msg);
+          setIsLoadingQuestions(false);
+          if (!hasReportedIssueRef.current) {
+            hasReportedIssueRef.current = true;
+            reportSiteError({
+              category: 'cbt_load_error',
+              title: `CBT Load Error: ${test.title}`,
+              message: msg,
+              testId: test.id,
+              testTitle: test.title,
+              screen: 'mock-test-cbt',
+              userEmail: userProfile?.email
+            });
+          }
+        }
+      }
+    })();
 
     return () => {
       isCancelled = true;
+      clearTimeout(watchdogTimer);
       window.removeEventListener('neetmbbs_mock_questions_updated', handleUpdate);
     };
-  }, [test.id, questions.length]);
+  }, [test.id, test.title, questions.length, reloadAttempt, userProfile?.email]);
+
+  // Quick automatic return countdown when test has 0 questions or fails to load
+  useEffect(() => {
+    if (!isLoadingQuestions && questions.length === 0) {
+      setAutoReturnSeconds(6);
+    } else {
+      setAutoReturnSeconds(null);
+    }
+  }, [isLoadingQuestions, questions.length]);
+
+  useEffect(() => {
+    if (autoReturnSeconds === null) return;
+    if (autoReturnSeconds <= 0) {
+      onExitTest();
+      return;
+    }
+    const t = setTimeout(() => {
+      setAutoReturnSeconds((prev) => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [autoReturnSeconds, onExitTest]);
 
   const testDuration = test.durationMinutes && test.durationMinutes > 0 ? test.durationMinutes : 180;
   const totalDurationSeconds = testDuration * 60;
@@ -396,44 +492,88 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
 
   if (isLoadingQuestions) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center space-y-4 font-['Plus_Jakarta_Sans',sans-serif]">
-        <div className="relative">
-          <div className="w-16 h-16 rounded-2xl bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
-            <Sparkles className="w-8 h-8 animate-spin" />
-          </div>
+      <div className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col items-center justify-center p-6 text-center space-y-5 font-['Plus_Jakarta_Sans',sans-serif]">
+        <div className="w-16 h-16 rounded-2xl bg-blue-500/20 border border-blue-500/30 flex items-center justify-center text-blue-400">
+          <Sparkles className="w-8 h-8 animate-spin" />
         </div>
         <div className="space-y-1.5 max-w-sm">
           <h2 className="text-lg font-black text-white font-['Outfit',sans-serif]">
             Preparing NEET CBT Environment...
           </h2>
-          <p className="text-xs text-slate-400">
-            Loading verified questions, diagrams, and official NTA timer for <span className="text-blue-400 font-bold">{test.title}</span>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Loading verified questions, diagrams, and official NTA timer for{' '}
+            <span className="text-blue-400 font-bold">{test.title}</span>
           </p>
         </div>
-        <div className="w-48 h-1.5 bg-slate-800 rounded-full overflow-hidden">
-          <div className="h-full bg-blue-500 animate-[pulse_1s_ease-in-out_infinite] w-3/4 rounded-full" />
+        <div className="w-52 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+          <div className="h-full bg-gradient-to-r from-blue-500 via-cyan-400 to-indigo-500 animate-pulse w-3/4 rounded-full" />
         </div>
+        <button
+          type="button"
+          onClick={onExitTest}
+          className="mt-2 min-h-[44px] px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          <span>Cancel &amp; Go Back</span>
+        </button>
       </div>
     );
   }
 
   if (!questions || questions.length === 0) {
     return (
-      <div className="fixed inset-0 z-50 bg-slate-900 text-white flex flex-col items-center justify-center p-6 text-center space-y-4 font-['Plus_Jakarta_Sans',sans-serif]">
-        <div className="w-16 h-16 rounded-2xl bg-amber-500/20 text-amber-400 flex items-center justify-center text-3xl font-black mx-auto border border-amber-500/30">
-          ⚠️
+      <div className="fixed inset-0 z-50 bg-slate-950 text-white flex flex-col items-center justify-center p-5 text-center font-['Plus_Jakarta_Sans',sans-serif]">
+        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-amber-500/15 text-amber-400 flex items-center justify-center mx-auto border border-amber-500/30">
+            <AlertTriangle className="w-7 h-7" />
+          </div>
+
+          <div className="space-y-1.5">
+            <h2 className="text-lg sm:text-xl font-black text-white font-['Outfit',sans-serif]">
+              {loadError ? 'Unable to Load This Test' : 'No Questions Available Yet'}
+            </h2>
+            <p className="text-slate-300 text-xs sm:text-sm leading-relaxed">
+              {loadError
+                ? `${loadError} (${test.title})`
+                : `"${test.title}" does not have any uploaded questions yet, so it cannot be started right now.`}
+            </p>
+          </div>
+
+          <div className="bg-slate-800/80 border border-slate-700 rounded-2xl p-3 text-left flex items-start gap-2.5">
+            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <p className="text-[11px] text-slate-300 leading-relaxed">
+              <strong className="text-white block">Admin has been automatically notified.</strong>
+              {autoReturnSeconds !== null
+                ? `Returning you safely to Mock Tests in ${autoReturnSeconds}s...`
+                : 'You can safely go back to browse other active mock tests.'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={onExitTest}
+              className="min-h-[44px] px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-black rounded-xl text-xs sm:text-sm transition shadow-lg flex items-center gap-1.5 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Go Back Now</span>
+            </button>
+
+            {loadError && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAutoReturnSeconds(null);
+                  setReloadAttempt((n) => n + 1);
+                }}
+                className="min-h-[44px] px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-bold rounded-xl text-xs sm:text-sm transition flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>Retry</span>
+              </button>
+            )}
+          </div>
         </div>
-        <h2 className="text-xl font-bold text-white">No Questions in this Mock Test</h2>
-        <p className="text-slate-400 text-sm max-w-md">
-          {test.title} does not contain any questions yet. Add questions via PDF upload, Markdown, or manual entry in the Admin Mock Test Manager.
-        </p>
-        <button
-          type="button"
-          onClick={onExitTest}
-          className="mt-4 px-6 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-sm transition shadow-lg cursor-pointer"
-        >
-          Return to Test Dashboard
-        </button>
       </div>
     );
   }

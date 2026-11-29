@@ -216,12 +216,26 @@ export function saveStoredMockQuestions(testId: string, questions: MockQuestion[
  * Universal fetcher for mock questions:
  * Tries: IndexedDB (with full diagrams) -> Memory Cache -> Server DB -> Cloudflare D1 -> Firebase RTDB
  */
+async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<any | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const resp = await fetch(url, controller ? { signal: controller.signal } : undefined);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function fetchMockQuestionsFromAnySource(testId: string): Promise<MockQuestion[]> {
   if (!testId) return [];
 
-  // A. Try IndexedDB first (contains authentic uncompressed diagram figures)
+  // A. Try IndexedDB first (fast timeout so mobile browsers never hang)
   try {
-    const fromIdb = await idbGetQuestions(testId);
+    const fromIdb = await idbGetQuestions(testId, 2000);
     if (fromIdb && fromIdb.length > 0) {
       questionsMemoryCache[testId] = fromIdb;
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
@@ -231,64 +245,49 @@ export async function fetchMockQuestionsFromAnySource(testId: string): Promise<M
     }
   } catch {}
 
-  // B. Server DB API
-  try {
-    const sResp = await fetch(resolveApiUrl(`/api/db/mock-questions?testId=${encodeURIComponent(testId)}`));
-    if (sResp.ok) {
-      const sJson = await sResp.json();
-      if (sJson && Array.isArray(sJson.questions) && sJson.questions.length > 0) {
-        const qs = sJson.questions as MockQuestion[];
-        questionsMemoryCache[testId] = qs;
-        idbSaveQuestions(testId, qs).catch(() => {});
-        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-          window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
-        }
-        return qs;
-      }
-    }
-  } catch {}
-
-  // C. Memory Cache
+  // B. Memory Cache
   if (questionsMemoryCache[testId] && questionsMemoryCache[testId].length > 0) {
     return questionsMemoryCache[testId];
   }
 
-  // C. Cloudflare D1 Database API
-  try {
-    const d1Resp = await fetch(resolveApiUrl(`/api/d1/questions?testId=${encodeURIComponent(testId)}`));
-    if (d1Resp.ok) {
-      const d1Json = await d1Resp.json();
-      if (d1Json && Array.isArray(d1Json.questions) && d1Json.questions.length > 0) {
-        const qs = d1Json.questions as MockQuestion[];
-        questionsMemoryCache[testId] = qs;
-        idbSaveQuestions(testId, qs).catch(() => {});
-        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-          window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
-        }
-        return qs;
-      }
+  // C. Server DB API (with strict 4.5s timeout)
+  const sJson = await fetchJsonWithTimeout(resolveApiUrl(`/api/db/mock-questions?testId=${encodeURIComponent(testId)}`), 4500);
+  if (sJson && Array.isArray(sJson.questions) && sJson.questions.length > 0) {
+    const qs = sJson.questions as MockQuestion[];
+    questionsMemoryCache[testId] = qs;
+    idbSaveQuestions(testId, qs).catch(() => {});
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
     }
-  } catch {}
+    return qs;
+  }
 
-  // D. Firebase RTDB
-  try {
-    const fbResp = await fetch(`${FIREBASE_RTDB_BASE}/mock_questions/${testId}.json`);
-    if (fbResp.ok) {
-      const fbData = await fbResp.json();
-      if (fbData) {
-        const list: MockQuestion[] = Array.isArray(fbData) ? fbData.filter(Boolean) : Object.values(fbData);
-        if (list.length > 0) {
-          questionsMemoryCache[testId] = list;
-          idbSaveQuestions(testId, list).catch(() => {});
-          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-            window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
-          }
-          return list;
-        }
-      }
+  // D. Cloudflare D1 Database API + Firebase RTDB in parallel (with strict 4.5s timeout each)
+  const [d1Json, fbData] = await Promise.all([
+    fetchJsonWithTimeout(resolveApiUrl(`/api/d1/questions?testId=${encodeURIComponent(testId)}`), 4500),
+    fetchJsonWithTimeout(`${FIREBASE_RTDB_BASE}/mock_questions/${testId}.json`, 4500)
+  ]);
+
+  if (d1Json && Array.isArray(d1Json.questions) && d1Json.questions.length > 0) {
+    const qs = d1Json.questions as MockQuestion[];
+    questionsMemoryCache[testId] = qs;
+    idbSaveQuestions(testId, qs).catch(() => {});
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
     }
-  } catch (e) {
-    console.warn('Error fetching mock questions from Firebase:', e);
+    return qs;
+  }
+
+  if (fbData) {
+    const list: MockQuestion[] = Array.isArray(fbData) ? fbData.filter(Boolean) : Object.values(fbData);
+    if (list.length > 0) {
+      questionsMemoryCache[testId] = list;
+      idbSaveQuestions(testId, list).catch(() => {});
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('neetmbbs_mock_questions_updated', { detail: { testId } }));
+      }
+      return list;
+    }
   }
 
   return [];

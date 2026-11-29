@@ -270,8 +270,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
       {/* Menu Options Group */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs divide-y divide-slate-100 overflow-hidden text-xs">
-        {/* 0. NEET Success Pass & Digital Suite */}
-        {onOpenNeetPass && (
+        {/* 0. NEET Success Pass & Digital Suite (Hidden if Admin hides Digital Pass plans) */}
+        {onOpenNeetPass && !storeConfig.hideDigitalPassSection && !storeConfig.pdfSimpleLayout && (
           <button
             id="profile-menu-neet-pass"
             onClick={onOpenNeetPass}
@@ -283,68 +283,70 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </div>
               <div>
                 <div className="flex items-center gap-1.5">
-                  <span className="font-black text-slate-900 block text-xs">NEET Success Pass & Library</span>
+                  <span className="font-black text-slate-900 block text-xs">NEET Success Pass &amp; Library</span>
                   <span className="text-[9px] font-black bg-amber-500 text-white px-1.5 py-0.2 rounded-full uppercase">VIP</span>
                 </div>
-                <span className="text-[10px] text-amber-900/80 font-medium">Digital Library, Free Resources & Student Dashboard</span>
+                <span className="text-[10px] text-amber-900/80 font-medium">Digital Library, Free Resources &amp; Student Dashboard</span>
               </div>
             </div>
             <ChevronRight className="w-4 h-4 text-amber-600" />
           </button>
         )}
 
-        {/* 0B. NEET (11th & 12th) Full Course */}
-        <div 
-          id="profile-menu-full-course"
-          onClick={async () => {
-            const isPurchased = hasUserPurchasedFullCourse(userProfile, orders);
-            if (isPurchased) {
-              const res = await fetchVerifiedCourseAccess(userProfile?.email, userProfile?.uid);
-              if (res.success && res.accessUrl) {
-                window.open(res.accessUrl, '_blank', 'noopener,noreferrer');
-                return;
+        {/* 0B. NEET (11th & 12th) Full Course (Hidden if Admin hides Courses section) */}
+        {!storeConfig.hideCoursesSection && (
+          <div 
+            id="profile-menu-full-course"
+            onClick={async () => {
+              const isPurchased = hasUserPurchasedFullCourse(userProfile, orders);
+              if (isPurchased) {
+                const res = await fetchVerifiedCourseAccess(userProfile?.email, userProfile?.uid);
+                if (res.success && res.accessUrl) {
+                  window.open(res.accessUrl, '_blank', 'noopener,noreferrer');
+                  return;
+                }
               }
-            }
-            if (onOpenFullCourse) {
-              onOpenFullCourse();
-            }
-          }}
-          className="w-full p-4 flex items-center justify-between bg-gradient-to-r from-indigo-500/10 via-blue-500/10 to-transparent hover:bg-indigo-500/15 transition text-left cursor-pointer active:bg-indigo-500/20"
-        >
-          <div className="flex items-center gap-3.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-xs border border-indigo-300">
-              <GraduationCap className="w-5 h-5 text-white" />
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5">
-                <span className="font-black text-slate-900 block text-xs">NEET (11th & 12th) Full Course</span>
-                {hasUserPurchasedFullCourse(userProfile, orders) ? (
-                  <span className="text-[9px] font-black bg-emerald-500 text-white px-1.5 py-0.2 rounded-full uppercase">
-                    Purchased
-                  </span>
-                ) : (
-                  <span className="text-[9px] font-black bg-indigo-600 text-white px-1.5 py-0.2 rounded-full uppercase">
-                    Full Bundle
-                  </span>
-                )}
+              if (onOpenFullCourse) {
+                onOpenFullCourse();
+              }
+            }}
+            className="w-full p-4 flex items-center justify-between bg-gradient-to-r from-indigo-500/10 via-blue-500/10 to-transparent hover:bg-indigo-500/15 transition text-left cursor-pointer active:bg-indigo-500/20"
+          >
+            <div className="flex items-center gap-3.5">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 via-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-xs border border-indigo-300">
+                <GraduationCap className="w-5 h-5 text-white" />
               </div>
-              <span className="text-[10px] text-indigo-900/80 font-medium">
-                {hasUserPurchasedFullCourse(userProfile, orders)
-                  ? 'Access Main Google Drive Study Folder'
-                  : 'Complete Class 11 + 12 Study Material on Google Drive'}
-              </span>
+              <div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-black text-slate-900 block text-xs">NEET (11th &amp; 12th) Full Course</span>
+                  {hasUserPurchasedFullCourse(userProfile, orders) ? (
+                    <span className="text-[9px] font-black bg-emerald-500 text-white px-1.5 py-0.2 rounded-full uppercase">
+                      Purchased
+                    </span>
+                  ) : (
+                    <span className="text-[9px] font-black bg-indigo-600 text-white px-1.5 py-0.2 rounded-full uppercase">
+                      Full Bundle
+                    </span>
+                  )}
+                </div>
+                <span className="text-[10px] text-indigo-900/80 font-medium">
+                  {hasUserPurchasedFullCourse(userProfile, orders)
+                    ? 'Access Main Google Drive Study Folder'
+                    : 'Complete Class 11 + 12 Study Material on Google Drive'}
+                </span>
+              </div>
             </div>
+            {hasUserPurchasedFullCourse(userProfile, orders) ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black bg-emerald-600 text-white shadow-xs animate-pulse">
+                <Unlock className="w-3 h-3" />
+                <span>Access Course</span>
+                <ExternalLink className="w-2.5 h-2.5" />
+              </span>
+            ) : (
+              <ChevronRight className="w-4 h-4 text-indigo-600" />
+            )}
           </div>
-          {hasUserPurchasedFullCourse(userProfile, orders) ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-black bg-emerald-600 text-white shadow-xs animate-pulse">
-              <Unlock className="w-3 h-3" />
-              <span>Access Course</span>
-              <ExternalLink className="w-2.5 h-2.5" />
-            </span>
-          ) : (
-            <ChevronRight className="w-4 h-4 text-indigo-600" />
-          )}
-        </div>
+        )}
 
         {/* 1. Orders & Invoices */}
         <button

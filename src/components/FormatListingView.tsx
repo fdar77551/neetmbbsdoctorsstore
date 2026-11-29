@@ -45,9 +45,12 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [failedImageIds, setFailedImageIds] = useState<Record<string, boolean>>({});
 
-  // Filter products strictly by format
+  // Filter products strictly by format (exclude pass-* dummy subscription plans from simple book/PDF grid)
   const formatProducts = useMemo(() => {
-    return products.filter(product => product.type === initialFormat);
+    return products.filter(product => {
+      if (product.id.startsWith('pass-')) return false;
+      return product.type === initialFormat;
+    });
   }, [products, initialFormat]);
 
   const handleShareClick = (e: React.MouseEvent, product: Product) => {
@@ -126,10 +129,12 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
         <div className="grid grid-cols-2 gap-2 sm:gap-3.5 sm:grid-cols-3 md:grid-cols-4">
           {formatProducts.map((product) => {
             const isWishlisted = wishlist.includes(product.id);
+            const isFreePdf = product.type === 'pdf' && (product.price === 0 || Boolean(product.isFreeResource));
             const isPurchased = product.type === 'pdf' && purchasedPdfs.includes(product.id);
-            const discountPercent = Math.round(
-              ((product.originalPrice - product.price) / product.originalPrice) * 100
-            );
+            const canDownloadDirectly = product.type === 'pdf' && (isFreePdf || isPurchased);
+            const discountPercent = product.originalPrice > product.price && product.price > 0
+              ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
+              : 0;
 
             return (
               <div
@@ -239,20 +244,28 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
                     )}
                   </div>
 
-                  {/* Flipkart Pricing Row */}
-                  <div className="flex items-baseline gap-1.5 mt-1.5 flex-wrap">
-                    <span className="text-xs sm:text-sm font-black text-slate-950 font-['Outfit',sans-serif]">
-                      ₹{product.price}
-                    </span>
-                    {product.originalPrice > product.price && (
-                      <span className="text-[10px] sm:text-[11px] text-slate-400 line-through font-normal">
-                        ₹{product.originalPrice}
+                  {/* Pricing Row (Shows FREE for ₹0 PDFs) */}
+                  <div className="flex items-baseline gap-1.5 mt-1.5 flex-wrap tabular-nums">
+                    {isFreePdf ? (
+                      <span className="text-xs sm:text-sm font-black text-emerald-700 font-['Outfit',sans-serif]">
+                        FREE
                       </span>
-                    )}
-                    {discountPercent > 0 && (
-                      <span className="text-[9.5px] sm:text-[10px] font-black text-emerald-600">
-                        {discountPercent}% off
-                      </span>
+                    ) : (
+                      <>
+                        <span className="text-xs sm:text-sm font-black text-slate-950 font-['Outfit',sans-serif]">
+                          ₹{product.price}
+                        </span>
+                        {product.originalPrice > product.price && (
+                          <span className="text-[10px] sm:text-[11px] text-slate-400 line-through font-normal">
+                            ₹{product.originalPrice}
+                          </span>
+                        )}
+                        {discountPercent > 0 && (
+                          <span className="text-[9.5px] sm:text-[10px] font-black text-emerald-600">
+                            {discountPercent}% off
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
 
@@ -268,8 +281,19 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
 
                 {/* ================= BOTTOM ACTION BUTTONS ================= */}
                 <div className="pt-2 sm:pt-2.5 border-t border-slate-100 mt-2">
-                  {isPurchased ? (
+                  {canDownloadDirectly ? (
                     <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => handleDownloadPdf(e, product)}
+                        disabled={downloadingId === product.id}
+                        className="flex-1 py-1.5 px-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-xl transition flex items-center justify-center gap-1 cursor-pointer shadow-2xs disabled:opacity-50"
+                        title="Download PDF Directly"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>{downloadingId === product.id ? 'Saving...' : 'Download'}</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={(e) => {
@@ -280,20 +304,10 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
                             onSelectProduct(product);
                           }
                         }}
-                        className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-[10px] sm:text-[11px] rounded-xl transition flex items-center justify-center gap-1 cursor-pointer shadow-2xs"
+                        className="p-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-xl border border-blue-200 transition active:scale-95 cursor-pointer"
+                        title="Read PDF"
                       >
-                        <Eye className="w-3 h-3" />
-                        <span>Read</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={(e) => handleDownloadPdf(e, product)}
-                        disabled={downloadingId === product.id}
-                        className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl transition active:scale-95 cursor-pointer disabled:opacity-50"
-                        title="Download PDF"
-                      >
-                        <Download className="w-3 h-3" />
+                        <Eye className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   ) : (

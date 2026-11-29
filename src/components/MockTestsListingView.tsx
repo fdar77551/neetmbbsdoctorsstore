@@ -733,7 +733,7 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
     );
   };
 
-  // Unified Test Card Renderer
+  // Unified Energetic Full-Width Test Card Renderer
   const renderTestCard = (test: MockTest, isSampleFreeSection?: boolean) => {
     const isPurchased = hasUserPurchasedMockTest(effectiveUser?.uid, effectiveUser?.email, test.id);
     const isCompleted = userAttempts.some(a => a.testId === test.id);
@@ -742,194 +742,230 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
     const primaryCatObj = categoryMap.get(primaryCatId);
     const isFree = test.isFree || test.price === 0;
 
-    const theme = getThemeStyles(primaryCatObj?.themePreset);
-    const cardTheme = {
-      border: theme.borderHover.split(' ').find(c => c.startsWith('hover:')) || 'hover:border-blue-500',
-      badge: theme.softTag
-    };
-
-    const categoryBadgeLabel = test.isStandalone && resolvedIds.length === 0
+    const categoryLabel = test.isStandalone && resolvedIds.length === 0
       ? 'Standalone Test'
       : primaryCatId === 'chapter_wise'
       ? (test.subject || 'Chapter Test')
       : primaryCatId === 'full_subject'
       ? (test.subject ? `${test.subject} Full` : 'Full Subject')
       : primaryCatId === 'full_syllabus'
-      ? 'Full PCB (720M)'
+      ? 'Full PCB · 720M'
       : (primaryCatObj?.name || 'Special Series');
 
-    const difficulty = (test.difficulty || 'Moderate').toLowerCase();
-    const diffColor = difficulty === 'easy' 
-      ? 'text-emerald-700 bg-emerald-50 border-emerald-200' 
-      : difficulty === 'hard'
-      ? 'text-rose-700 bg-rose-50 border-rose-200'
-      : 'text-amber-700 bg-amber-50 border-amber-200';
+    const subjectKey = (test.subject || primaryCatId || '').toLowerCase();
+    const palette = subjectKey.includes('phys')
+      ? {
+          headerGradient: 'from-blue-600 via-indigo-600 to-violet-600',
+          border: 'border-blue-200/90 hover:border-blue-400',
+          statAccent: 'bg-blue-50/80 border-blue-100 text-blue-900',
+          iconTint: 'text-blue-600',
+          ctaGradient: 'from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700'
+        }
+      : subjectKey.includes('chem')
+      ? {
+          headerGradient: 'from-emerald-600 via-teal-600 to-cyan-600',
+          border: 'border-emerald-200/90 hover:border-emerald-400',
+          statAccent: 'bg-emerald-50/80 border-emerald-100 text-emerald-900',
+          iconTint: 'text-emerald-600',
+          ctaGradient: 'from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700'
+        }
+      : subjectKey.includes('bio') || subjectKey.includes('bot') || subjectKey.includes('zoo')
+      ? {
+          headerGradient: 'from-fuchsia-600 via-purple-600 to-indigo-600',
+          border: 'border-purple-200/90 hover:border-purple-400',
+          statAccent: 'bg-purple-50/80 border-purple-100 text-purple-900',
+          iconTint: 'text-purple-600',
+          ctaGradient: 'from-fuchsia-600 to-purple-600 hover:from-fuchsia-700 hover:to-purple-700'
+        }
+      : {
+          headerGradient: 'from-orange-500 via-rose-500 to-pink-600',
+          border: 'border-orange-200/90 hover:border-orange-400',
+          statAccent: 'bg-amber-50/80 border-amber-100 text-amber-950',
+          iconTint: 'text-orange-600',
+          ctaGradient: 'from-orange-500 to-rose-600 hover:from-orange-600 hover:to-rose-700'
+        };
+
+    const storedCount = getStoredMockQuestions(test.id).length;
+    const totalQs = storedCount > 0 ? storedCount : test.totalQuestions;
+    const difficultyLabel = (test.difficulty || 'Moderate');
+    const diffLower = difficultyLabel.toLowerCase();
+    const diffTextClass =
+      diffLower === 'easy'
+        ? 'text-emerald-700'
+        : diffLower === 'hard'
+        ? 'text-rose-700'
+        : 'text-amber-700';
+
+    const statusLabel = isCompleted
+      ? 'Completed'
+      : isPurchased
+      ? 'Unlocked'
+      : isFree || isSampleFreeSection
+      ? 'Free Sample'
+      : `₹${test.price}`;
 
     return (
-      <div
+      <article
         key={test.id}
-        className={`bg-white rounded-2xl border ${isFree ? 'border-emerald-200/90 shadow-2xs hover:border-emerald-400 hover:shadow-md' : 'border-slate-200/90 shadow-2xs hover:shadow-md'} transition-all overflow-hidden flex flex-col justify-between ${cardTheme.border} group min-w-0`}
+        className={`w-full bg-white rounded-2xl border ${palette.border} shadow-sm hover:shadow-lg transition-all duration-200 overflow-hidden flex flex-col justify-between group min-w-0`}
       >
-        {/* Top Compact Content Area */}
-        <div className="p-3 sm:p-3.5 space-y-2">
-          {/* Header Badges (Max 2 concise badges left + access pill right) */}
-          <div className="flex items-center justify-between gap-1.5 min-w-0">
-            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
-              <span className="text-[10px] font-black text-slate-900 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded-md font-['Outfit',sans-serif] shrink-0">
+        {/* Vibrant Energetic Subject Header Band */}
+        <div className={`bg-gradient-to-r ${palette.headerGradient} px-4 py-3 text-white relative overflow-hidden`}>
+          <div className="absolute -right-6 -top-6 w-24 h-24 rounded-full bg-white/10 pointer-events-none" />
+          <div className="relative z-10 flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 text-xs font-bold tracking-wide text-white/95 min-w-0">
+              <span className="font-mono font-black text-white shrink-0">
                 {test.testNumber || 'NEET'}
               </span>
-              <span className={`text-[9.5px] font-black uppercase px-1.5 py-0.5 rounded-md border ${cardTheme.badge} truncate`}>
-                {categoryBadgeLabel}
-              </span>
+              <span aria-hidden="true" className="text-white/50">·</span>
+              <span className="truncate font-semibold">{categoryLabel}</span>
             </div>
 
-            {/* Access Badge */}
-            <div className="shrink-0">
+            <div className="shrink-0 flex items-center gap-1.5 text-xs font-black text-white bg-black/20 backdrop-blur-xs px-2.5 py-1 rounded-lg tabular-nums">
               {isCompleted ? (
-                <span className="inline-flex items-center gap-1 text-[9.5px] font-black text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                  <CheckCircle2 className="w-3 h-3 text-emerald-600" /> Done
-                </span>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" />
               ) : isPurchased ? (
-                <span className="inline-flex items-center gap-1 text-[9.5px] font-black text-blue-800 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">
-                  <ShieldCheck className="w-3 h-3 text-blue-600" /> Unlocked
-                </span>
-              ) : isFree ? (
-                <span className="inline-flex items-center gap-1 text-[9.5px] font-black text-emerald-700 bg-emerald-100/90 border border-emerald-300 px-2 py-0.5 rounded-full">
-                  <Sparkles className="w-3 h-3 text-emerald-600" /> Free
-                </span>
+                <ShieldCheck className="w-3.5 h-3.5 text-sky-200" />
+              ) : isFree || isSampleFreeSection ? (
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
               ) : (
-                <span className="inline-flex items-center gap-1 text-[9.5px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
-                  <Lock className="w-2.5 h-2.5 text-amber-500" /> ₹{test.price}
-                </span>
+                <Lock className="w-3.5 h-3.5 text-amber-300" />
               )}
+              <span>{statusLabel}</span>
             </div>
           </div>
 
-          {/* Title & Single-line Chapter if present */}
-          <div className="space-y-0.5">
-            {test.chapter && (
-              <div className="flex items-center gap-1 text-[10px] font-bold text-blue-700 truncate">
-                <BookOpen className="w-3 h-3 text-blue-600 shrink-0" />
-                <span className="truncate">{test.chapter}</span>
-              </div>
-            )}
-            <h3 
+          {test.chapter && (
+            <div className="relative z-10 flex items-center gap-1.5 text-[11px] font-semibold text-white/90 mt-1.5 truncate">
+              <BookOpen className="w-3.5 h-3.5 text-white/80 shrink-0" />
+              <span className="truncate">{test.chapter}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Crisp High-Contrast Body */}
+        <div className="p-4 space-y-3.5 flex-1 flex flex-col justify-between">
+          <div className="space-y-1.5">
+            <h3
               onClick={() => setSharedTestModal(test)}
-              className="text-sm font-black text-slate-900 font-['Outfit',sans-serif] leading-snug line-clamp-2 group-hover:text-blue-600 transition cursor-pointer"
-              title="Click to view test syllabus & details"
+              className="text-base sm:text-lg font-black text-slate-900 font-['Outfit',sans-serif] leading-snug group-hover:text-blue-600 transition cursor-pointer line-clamp-2"
+              title="Tap to view complete syllabus & exam details"
             >
               {test.title}
             </h3>
+            <p className="text-xs text-slate-600 leading-relaxed line-clamp-2">
+              {test.description ||
+                test.shortDescription ||
+                (isFree
+                  ? 'Free NTA CBT mock test with live timer, negative marking (+4/-1), and step-by-step solutions.'
+                  : 'Authentic NTA NEET pattern paper with verified keys, explanations, and All India Rank.')}
+            </p>
           </div>
 
-          {/* Compact 1-line Description */}
-          <p className="text-[11px] text-slate-500 leading-snug line-clamp-1">
-            {test.description || test.shortDescription || (isFree ? 'Free NTA CBT mock test with step-by-step solutions.' : 'NEET pattern questions with detailed explanations.')}
-          </p>
-
-          {/* Compact Scannable Metadata Row */}
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[11px] text-slate-500 font-medium tabular-nums">
-            <span className="font-bold text-slate-800 flex items-center gap-1">
-              <HelpCircle className="w-3 h-3 text-blue-600" />
-              {(() => {
-                const storedCount = getStoredMockQuestions(test.id).length;
-                const total = storedCount > 0 ? storedCount : test.totalQuestions;
-                return `${total} Qs`;
-              })()}
-            </span>
-            <span>·</span>
-            <span className="flex items-center gap-1">
-              <Clock className="w-3 h-3 text-slate-400" />
-              {test.durationMinutes}m
-            </span>
-            <span>·</span>
-            <span className="font-bold text-slate-700">
-              {test.maxMarks || 720}M
-            </span>
-            <span>·</span>
-            <span className={`text-[10px] font-bold capitalize px-1.5 py-0.2 rounded border ${diffColor}`}>
-              {test.difficulty || 'Moderate'}
-            </span>
+          {/* 4-Column Tabular Metrics Bar */}
+          <div className={`grid grid-cols-4 gap-2 rounded-xl border p-2.5 text-center tabular-nums ${palette.statAccent}`}>
+            <div>
+              <div className="text-[10px] font-semibold text-slate-500">Questions</div>
+              <div className="text-xs sm:text-sm font-black text-slate-900 mt-0.5">{totalQs}</div>
+            </div>
+            <div className="border-l border-slate-200/80">
+              <div className="text-[10px] font-semibold text-slate-500">Time</div>
+              <div className="text-xs sm:text-sm font-black text-slate-900 mt-0.5">{test.durationMinutes}m</div>
+            </div>
+            <div className="border-l border-slate-200/80">
+              <div className="text-[10px] font-semibold text-slate-500">Marks</div>
+              <div className="text-xs sm:text-sm font-black text-slate-900 mt-0.5">{test.maxMarks || 720}</div>
+            </div>
+            <div className="border-l border-slate-200/80">
+              <div className="text-[10px] font-semibold text-slate-500">Level</div>
+              <div className={`text-xs sm:text-sm font-black capitalize mt-0.5 truncate px-0.5 ${diffTextClass}`}>
+                {difficultyLabel}
+              </div>
+            </div>
           </div>
         </div>
 
-        {/* Card Action Buttons Toolbar */}
-        <div className="px-3 sm:px-3.5 py-2 bg-slate-50/80 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1">
+        {/* Full-Width Interactive Footer Toolbar */}
+        <div className="px-4 py-3 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onOpenLeaderboard ? onOpenLeaderboard(test) : setActiveLeaderboardTest(test)}
-              className="min-h-[44px] sm:min-h-[38px] min-w-[44px] sm:min-w-[38px] p-1.5 hover:bg-white text-slate-500 hover:text-amber-600 rounded-xl transition cursor-pointer border border-transparent hover:border-slate-200 flex items-center justify-center"
+              onClick={() => (onOpenLeaderboard ? onOpenLeaderboard(test) : setActiveLeaderboardTest(test))}
+              className="min-h-[42px] px-2.5 py-2 bg-white hover:bg-amber-50 text-slate-700 hover:text-amber-700 rounded-xl transition cursor-pointer border border-slate-200 hover:border-amber-300 flex items-center gap-1.5 text-xs font-bold whitespace-nowrap"
               title="View Leaderboard & Rankings"
             >
-              <Trophy className="w-3.5 h-3.5" />
+              <Trophy className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span className="hidden sm:inline">Rank</span>
             </button>
 
             <button
               type="button"
               onClick={() => setShareModalTest(test)}
-              className="min-h-[44px] sm:min-h-[38px] min-w-[44px] sm:min-w-[38px] p-1.5 hover:bg-white text-slate-500 hover:text-blue-600 rounded-xl transition cursor-pointer border border-transparent hover:border-slate-200 flex items-center justify-center"
+              className="min-h-[42px] px-2.5 py-2 bg-white hover:bg-blue-50 text-slate-700 hover:text-blue-700 rounded-xl transition cursor-pointer border border-slate-200 hover:border-blue-300 flex items-center gap-1.5 text-xs font-bold whitespace-nowrap"
               title="Share this test"
             >
-              <Share2 className="w-3.5 h-3.5" />
+              <Share2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+              <span>Share</span>
             </button>
 
             <button
               type="button"
               onClick={() => setSharedTestModal(test)}
-              className="min-h-[44px] sm:min-h-[38px] text-[11px] font-bold text-slate-600 hover:text-blue-600 px-2 py-1 rounded-lg transition cursor-pointer whitespace-nowrap"
+              className="min-h-[42px] px-3 py-2 bg-white hover:bg-indigo-50 text-slate-800 hover:text-indigo-700 rounded-xl transition cursor-pointer border border-slate-200 hover:border-indigo-300 flex items-center gap-1.5 text-xs font-bold whitespace-nowrap"
+              title="View Test Syllabus & Pattern"
             >
-              Syllabus
+              <BookOpen className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+              <span>Syllabus</span>
             </button>
           </div>
 
-          {/* Primary Start / Unlock Button (>= 44px touch target on mobile) */}
-          <div className="shrink-0">
+          {/* Primary Action CTA */}
+          <div className="shrink-0 ml-auto">
             {isCompleted ? (
               <button
                 type="button"
                 onClick={() => handleTestStartClick(test)}
-                className="min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 bg-slate-900 hover:bg-black text-white text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 active:scale-98 whitespace-nowrap"
+                className="min-h-[42px] px-4 py-2 bg-slate-900 hover:bg-black text-white text-xs sm:text-sm font-black rounded-xl transition cursor-pointer flex items-center gap-1.5 shadow-sm whitespace-nowrap"
               >
-                <RotateCcw className="w-3 h-3" />
+                <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reattempt</span>
               </button>
             ) : isPurchased ? (
               <button
                 type="button"
                 onClick={() => handleTestStartClick(test)}
-                className="min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-black rounded-xl shadow-xs transition cursor-pointer flex items-center gap-1 active:scale-98 whitespace-nowrap"
+                className={`min-h-[42px] px-4 py-2 bg-gradient-to-r ${palette.ctaGradient} text-white text-xs sm:text-sm font-black rounded-xl shadow-sm transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap`}
               >
-                <Play className="w-3 h-3 fill-white" />
+                <Play className="w-3.5 h-3.5 fill-white" />
                 <span>Start Test</span>
               </button>
             ) : isFree ? (
               <button
                 type="button"
                 onClick={() => handleTestStartClick(test)}
-                className="min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white text-xs font-black rounded-xl shadow-xs transition cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                className="min-h-[42px] px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs sm:text-sm font-black rounded-xl shadow-sm transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
               >
-                <Play className="w-3 h-3 fill-white" />
+                <Play className="w-3.5 h-3.5 fill-white" />
                 <span>Start Free</span>
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => onBuyTest ? onBuyTest(test) : setSharedTestModal(test)}
-                className="min-h-[44px] sm:min-h-[38px] px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 active:scale-98 text-white text-xs font-black rounded-xl shadow-xs transition cursor-pointer flex items-center gap-1 whitespace-nowrap tabular-nums"
+                onClick={() => (onBuyTest ? onBuyTest(test) : setSharedTestModal(test))}
+                className={`min-h-[42px] px-4 py-2 bg-gradient-to-r ${palette.ctaGradient} text-white text-xs sm:text-sm font-black rounded-xl shadow-sm transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap tabular-nums`}
               >
-                <Lock className="w-3 h-3" />
+                <Lock className="w-3.5 h-3.5" />
                 <span>Unlock ₹{test.price}</span>
               </button>
             )}
           </div>
         </div>
-      </div>
+      </article>
     );
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 py-3 sm:py-6 px-2 sm:px-6 font-['Plus_Jakarta_Sans',sans-serif]">
+    <div className="min-h-screen bg-slate-50 py-2.5 sm:py-6 px-1.5 sm:px-5 font-['Plus_Jakarta_Sans',sans-serif]">
       <div className="max-w-7xl mx-auto space-y-4 sm:space-y-6">
 
         {/* ============================================================== */}
@@ -2013,72 +2049,70 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
                     </div>
                   ) : isCategoryView ? (
                     <>
-                      {/* 1️⃣ FREE TESTS SECTION (Sample Tests) */}
-                      <div className="bg-gradient-to-br from-emerald-50/70 via-teal-50/40 to-white rounded-2xl sm:rounded-3xl p-4 sm:p-6 border-2 border-emerald-300/80 shadow-2xs space-y-4">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-emerald-200/60 pb-3.5">
+                      {/* 1. FREE TESTS SECTION (Full-Width Energetic Layout) */}
+                      <section className="space-y-4">
+                        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-emerald-200/80 px-1">
                           <div className="space-y-1">
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10.5px] font-black uppercase tracking-wider">
-                              <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>Free Tests Section • Sample Tests</span>
-                            </div>
-                            <h3 className="text-base sm:text-xl font-black text-slate-900 font-['Outfit',sans-serif]">
+                            <p className="text-xs font-bold text-emerald-700 tracking-wide">
+                              Free Sample Tests · Instant CBT Access
+                            </p>
+                            <h3 className="text-lg sm:text-2xl font-black text-slate-900 font-['Outfit',sans-serif] tracking-tight">
                               Free Sample {activeCategoryObj?.name || 'Mock Tests'} ({freeTests.length})
                             </h3>
-                            <p className="text-xs text-slate-600 leading-relaxed max-w-2xl">
-                              Attend these free tests immediately without payment to experience the official CBT timer and question pattern.
+                            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-2xl">
+                              Attempt these free tests immediately to experience the official NTA CBT timer and question pattern.
                             </p>
                           </div>
-                          <span className="text-xs font-black text-emerald-900 bg-white border border-emerald-300 px-3 py-1 rounded-xl shadow-2xs self-start sm:self-auto shrink-0">
-                            {freeTests.length} Free Sample {freeTests.length === 1 ? 'Test' : 'Tests'}
+                          <span className="text-xs font-bold text-emerald-800 shrink-0 tabular-nums">
+                            {freeTests.length} Free {freeTests.length === 1 ? 'Test' : 'Tests'} Ready
                           </span>
                         </div>
 
                         {freeTests.length === 0 ? (
-                          <div className="text-center py-6 bg-white/80 rounded-2xl border border-dashed border-emerald-300 p-4">
+                          <div className="text-center py-6 bg-white rounded-2xl border border-dashed border-emerald-300 p-4">
                             <p className="text-xs font-bold text-slate-700">No free sample tests published in this category yet.</p>
                             <p className="text-[11px] text-slate-500 mt-0.5">Admin can publish free sample tests into this category anytime.</p>
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-4 pt-1">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             {freeTests.map(test => renderTestCard(test, true))}
                           </div>
                         )}
-                      </div>
+                      </section>
 
-                      {/* 2️⃣ PAID TESTS SECTION (Complete Master Series) */}
-                      <div className="bg-white rounded-2xl sm:rounded-3xl p-4 sm:p-6 border border-slate-200/90 shadow-2xs space-y-4">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
+                      {/* 2. PAID TESTS SECTION (Complete Master Series — Full-Width Layout) */}
+                      <section className="space-y-4 pt-2">
+                        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-slate-200 px-1">
                           <div className="space-y-1">
-                            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 text-[10.5px] font-black uppercase tracking-wider">
-                              <Lock className="w-3.5 h-3.5 text-purple-600" />
-                              <span>Complete Test Series • Pay to Unlock</span>
-                            </div>
-                            <h3 className="text-base sm:text-xl font-black text-slate-900 font-['Outfit',sans-serif]">
+                            <p className="text-xs font-bold text-indigo-700 tracking-wide">
+                              Complete Test Series · Verified Keys &amp; Rank
+                            </p>
+                            <h3 className="text-lg sm:text-2xl font-black text-slate-900 font-['Outfit',sans-serif] tracking-tight">
                               Complete {activeCategoryObj?.name || 'Master Series'} ({paidTests.length})
                             </h3>
-                            <p className="text-xs text-slate-500 leading-relaxed max-w-2xl">
-                              Unlock full access with official NTA CBT timer, verified answer keys, detailed explanations, and All India Rank analytics.
+                            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-2xl">
+                              Unlock full access with official NTA CBT timer, detailed solutions, and All India Rank analytics.
                             </p>
                           </div>
-                          <span className="text-xs font-black text-slate-700 bg-slate-100 border border-slate-200 px-3 py-1 rounded-xl self-start sm:self-auto shrink-0">
+                          <span className="text-xs font-bold text-indigo-800 shrink-0 tabular-nums">
                             {paidTests.length} Premium {paidTests.length === 1 ? 'Test' : 'Tests'}
                           </span>
                         </div>
 
                         {paidTests.length === 0 ? (
-                          <div className="text-center py-6 bg-slate-50 rounded-2xl border border-slate-200 p-4">
+                          <div className="text-center py-6 bg-white rounded-2xl border border-slate-200 p-4">
                             <p className="text-xs font-bold text-slate-700">No premium tests published in this section yet.</p>
                           </div>
                         ) : (
-                          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-4 pt-1">
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                             {paidTests.map(test => renderTestCard(test, false))}
                           </div>
                         )}
-                      </div>
+                      </section>
                     </>
                   ) : (
-                    /* Default Simple Grid for Purchased or Free Sample View */
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-4">
+                    /* Default Full-Width Grid for Purchased or Free Sample View */
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {displayedTests.map(test => renderTestCard(test))}
                     </div>
                   )}
@@ -2103,10 +2137,12 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
 
       </div>
 
-      {/* Modals */}
+      {/* Modals (isOpen={true} explicitly passed so Syllabus, Share, and Leaderboard always open) */}
       {activeLeaderboardTest && (
         <MockTestLeaderboardModal
           test={activeLeaderboardTest}
+          isOpen={true}
+          currentUserEmail={effectiveUser?.email}
           onClose={() => setActiveLeaderboardTest(null)}
         />
       )}
@@ -2114,7 +2150,14 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
       {sharedTestModal && (
         <MockTestDetailModal
           test={sharedTestModal}
+          isOpen={true}
           currentUser={effectiveUser}
+          onRequireAuth={onOpenAuth}
+          onOpenLeaderboard={(t) => {
+            setSharedTestModal(null);
+            if (onOpenLeaderboard) onOpenLeaderboard(t);
+            else setActiveLeaderboardTest(t);
+          }}
           onStartTest={(t) => {
             setSharedTestModal(null);
             handleTestStartClick(t);
@@ -2130,6 +2173,7 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
       {shareModalTest && (
         <MockTestShareModal
           test={shareModalTest}
+          isOpen={true}
           onClose={() => setShareModalTest(null)}
         />
       )}

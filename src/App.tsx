@@ -68,6 +68,8 @@ import {
   COURSE_ID 
 } from './lib/fullCourseData';
 import { CheckCircle2, Package } from 'lucide-react';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { reportSiteError } from './lib/errorReporter';
 
 export default function App() {
   // Navigation & View States
@@ -210,13 +212,28 @@ export default function App() {
       if (cfg) setFullCourseConfig(cfg);
     }).catch(() => {});
 
-    // Check deep linking for full course
+    // Check deep linking for full course & shared mock test links
     try {
       const urlParams = new URLSearchParams(window.location.search);
-      if (urlParams.get('course') === 'neet-full-course' || window.location.hash === '#full-course' || window.location.hash === '#neet-full-course') {
+      if (urlParams.get('testId') || urlParams.get('mockTest')) {
+        setCurrentScreen('mock-tests');
+      } else if (urlParams.get('course') === 'neet-full-course' || window.location.hash === '#full-course' || window.location.hash === '#neet-full-course') {
         setCurrentScreen('neet-full-course');
       }
     } catch (e) {}
+
+    // Lightweight global error reporter (ignores benign ResizeObserver/HMR noise)
+    const handleWindowError = (event: ErrorEvent) => {
+      const msg = String(event?.message || '');
+      if (!msg || /ResizeObserver|WebSocket|HMR|Script error/i.test(msg)) return;
+      reportSiteError({
+        category: 'runtime_crash',
+        title: 'Unhandled Browser Error',
+        message: msg,
+        screen: window.location.pathname + window.location.search
+      });
+    };
+    window.addEventListener('error', handleWindowError);
 
     const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
       if (fbUser && fbUser.email) {
@@ -258,6 +275,7 @@ export default function App() {
       window.removeEventListener('neetmbbs_course_config_updated', handleCourseConfigUpdate);
       window.removeEventListener('neetmbbs_mock_tests_updated', handleMockTestsUpdate);
       window.removeEventListener('neetmbbs_navigate_mock_tests', handleNavigateMockTests);
+      window.removeEventListener('error', handleWindowError);
       unsubscribe();
     };
   }, []);
@@ -586,6 +604,8 @@ export default function App() {
   }, [userProfile, orders]);
 
   const isCbtMode = currentScreen === 'mock-test-cbt';
+  const useSimplePdfLayout = Boolean(storeConfig.pdfSimpleLayout || storeConfig.hideDigitalPassSection);
+  const hideCourses = Boolean(storeConfig.hideCoursesSection);
 
   return (
     <div className="min-h-screen bg-slate-100 font-['Plus_Jakarta_Sans',sans-serif] flex justify-center selection:bg-blue-600 selection:text-white">
@@ -612,11 +632,18 @@ export default function App() {
             isHomeView={currentScreen === 'home'}
             currentScreen={currentScreen}
             onNavigate={handleNavigateScreen}
+            hideDigitalPassSection={useSimplePdfLayout}
           />
         )}
 
         {/* Dynamic Main Body */}
         <main className={`flex-1 ${isCbtMode ? 'pb-0' : 'pb-20 sm:pb-28'} bg-slate-50`}>
+          <ErrorBoundary
+            scope={currentScreen}
+            userEmail={userProfile?.email}
+            onGoBack={() => handleNavigateScreen(currentScreen === 'mock-test-cbt' || currentScreen === 'mock-test-result' ? 'mock-tests' : 'home')}
+            onGoHome={() => handleNavigateScreen('home')}
+          >
           {/* ================= 1. REDESIGNED HOME SCREEN ================= */}
           {currentScreen === 'home' && (
             <div className="max-w-7xl mx-auto space-y-3 sm:space-y-5 lg:space-y-6 p-2 sm:p-4 lg:p-6 pb-16 sm:pb-20">
@@ -636,27 +663,29 @@ export default function App() {
                 onNavigateMockTests={() => handleNavigateScreen('mock-tests')}
                 onNavigatePasses={() => {
                   setSelectedFormat('pdf');
-                  handleNavigateScreen('neet-pass');
+                  handleNavigateScreen(useSimplePdfLayout ? 'format-listing' : 'neet-pass');
                 }}
                 onNavigateFreeResources={() => {
                   setSelectedFormat('pdf');
-                  handleNavigateScreen('neet-pass');
+                  handleNavigateScreen(useSimplePdfLayout ? 'format-listing' : 'neet-pass');
                 }}
                 onSelectCategory={handleSelectCategory}
               />
 
-              {/* 2B. NEET (11th & 12th) Full Course Premium Section */}
-              <HomeFullCourseCard
-                config={fullCourseConfig}
-                userProfile={userProfile}
-                orders={orders}
-                onViewCourse={() => handleNavigateScreen('neet-full-course')}
-                onQuickBuy={handleEnrollFullCourse}
-                onRequireAuth={() => {
-                  setAuthInitialMode('login');
-                  setIsAuthOpen(true);
-                }}
-              />
+              {/* 2B. NEET (11th & 12th) Full Course Premium Section (Hidden when Admin toggles hideCoursesSection) */}
+              {!hideCourses && (
+                <HomeFullCourseCard
+                  config={fullCourseConfig}
+                  userProfile={userProfile}
+                  orders={orders}
+                  onViewCourse={() => handleNavigateScreen('neet-full-course')}
+                  onQuickBuy={handleEnrollFullCourse}
+                  onRequireAuth={() => {
+                    setAuthInitialMode('login');
+                    setIsAuthOpen(true);
+                  }}
+                />
+              )}
 
               {/* 3. Popular Physical Books (Horizontal scroll / desktop grid, chosen by admin) */}
               <PopularPhysicalBooksSection
@@ -703,7 +732,7 @@ export default function App() {
 
           {/* ================= MOCK TESTS SECTION ================= */}
           {currentScreen === 'mock-tests' && (
-            <div className="p-3.5 sm:p-6 pb-16">
+            <div className="px-1.5 py-2 sm:p-5 pb-16">
               <MockTestsListingView
                 userProfile={userProfile}
                 isAdmin={isAdmin}
@@ -726,12 +755,19 @@ export default function App() {
 
           {/* ================= CBT EXAM INTERFACE ================= */}
           {currentScreen === 'mock-test-cbt' && activeMockTest && (
-            <CbtTestInterface
-              test={activeMockTest}
-              userProfile={userProfile}
-              onSubmitTest={handleSubmitMockTest}
-              onExitTest={() => handleNavigateScreen('mock-tests')}
-            />
+            <ErrorBoundary
+              scope={`cbt:${activeMockTest.id}`}
+              userEmail={userProfile?.email}
+              onGoBack={() => handleNavigateScreen('mock-tests')}
+              onGoHome={() => handleNavigateScreen('home')}
+            >
+              <CbtTestInterface
+                test={activeMockTest}
+                userProfile={userProfile}
+                onSubmitTest={handleSubmitMockTest}
+                onExitTest={() => handleNavigateScreen('mock-tests')}
+              />
+            </ErrorBoundary>
           )}
 
           {/* ================= MOCK TEST RESULTS & SCORECARD ================= */}
@@ -760,8 +796,8 @@ export default function App() {
 
           {/* ================= 2. FORMAT LISTING DEDICATED VIEW / SOFTCOPY PORTAL ================= */}
           {currentScreen === 'format-listing' && (
-            <div className="p-3.5 pb-12">
-              {selectedFormat === 'pdf' ? (
+            <div className="p-2.5 sm:p-4 pb-12">
+              {selectedFormat === 'pdf' && !useSimplePdfLayout ? (
                 <SoftCopyPdfPortal
                   products={products}
                   orders={orders}
@@ -776,6 +812,7 @@ export default function App() {
                   onOpenInvoice={(order) => setActiveInvoiceOrder(order)}
                   onBackToHome={() => setCurrentScreen('home')}
                   initialTab="pass"
+                  hideDigitalPassPlans={Boolean(storeConfig.hideDigitalPassSection)}
                 />
               ) : (
                 <FormatListingView
@@ -797,22 +834,39 @@ export default function App() {
 
           {/* ================= 2B. DIRECT NEET PASS / DIGITAL SUITE SCREEN ================= */}
           {currentScreen === 'neet-pass' && (
-            <div className="p-3.5 pb-12">
-              <SoftCopyPdfPortal
-                products={products}
-                orders={orders}
-                userProfile={userProfile}
-                onAddToCart={handleAddToCart}
-                onQuickBuy={handleQuickBuy}
-                onOpenPdfReader={(url, title) => setPdfReaderData({ url, title })}
-                onOpenAuth={(mode) => {
-                  setAuthInitialMode(mode || 'login');
-                  setIsAuthOpen(true);
-                }}
-                onOpenInvoice={(order) => setActiveInvoiceOrder(order)}
-                onBackToHome={() => setCurrentScreen('home')}
-                initialTab="pass"
-              />
+            <div className="p-2.5 sm:p-4 pb-12">
+              {useSimplePdfLayout ? (
+                <FormatListingView
+                  initialFormat="pdf"
+                  products={products}
+                  wishlist={wishlist}
+                  purchasedPdfs={purchasedProductIds}
+                  onBackToHome={() => setCurrentScreen('home')}
+                  onSelectProduct={(p) => setSelectedProduct(p)}
+                  onAddToCart={handleAddToCart}
+                  onQuickBuy={handleQuickBuy}
+                  onToggleWishlist={handleToggleWishlist}
+                  onOpenPdfReader={(url, title) => setPdfReaderData({ url, title })}
+                  initialCategory="all"
+                />
+              ) : (
+                <SoftCopyPdfPortal
+                  products={products}
+                  orders={orders}
+                  userProfile={userProfile}
+                  onAddToCart={handleAddToCart}
+                  onQuickBuy={handleQuickBuy}
+                  onOpenPdfReader={(url, title) => setPdfReaderData({ url, title })}
+                  onOpenAuth={(mode) => {
+                    setAuthInitialMode(mode || 'login');
+                    setIsAuthOpen(true);
+                  }}
+                  onOpenInvoice={(order) => setActiveInvoiceOrder(order)}
+                  onBackToHome={() => setCurrentScreen('home')}
+                  initialTab="pass"
+                  hideDigitalPassPlans={Boolean(storeConfig.hideDigitalPassSection)}
+                />
+              )}
             </div>
           )}
 
@@ -865,25 +919,41 @@ export default function App() {
               onExploreStore={() => setCurrentScreen('home')}
               onOpenDigitalPortal={() => {
                 setSelectedFormat('pdf');
-                setCurrentScreen('neet-pass');
+                setCurrentScreen(useSimplePdfLayout ? 'format-listing' : 'neet-pass');
               }}
             />
           )}
 
           {/* ================= 4B. NEET (11th & 12th) FULL COURSE DETAILS PAGE ================= */}
           {currentScreen === 'neet-full-course' && (
-            <FullCourseDetailView
-              config={fullCourseConfig}
-              userProfile={userProfile}
-              orders={orders}
-              onBack={() => handleNavigateScreen('home')}
-              onEnrollCourse={handleEnrollFullCourse}
-              onOpenAuth={(mode) => {
-                setAuthInitialMode(mode || 'login');
-                setIsAuthOpen(true);
-              }}
-              onOpenSupport={() => setIsSupportOpen(true)}
-            />
+            hideCourses && !isAdmin ? (
+              <div className="p-8 text-center max-w-md mx-auto space-y-3">
+                <h3 className="text-base font-black text-slate-900">Courses Currently Unavailable</h3>
+                <p className="text-xs text-slate-500">
+                  Courses are currently hidden by the store administrator. Explore our Books, PDFs, and Mock Tests instead.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleNavigateScreen('home')}
+                  className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl cursor-pointer"
+                >
+                  Return Home
+                </button>
+              </div>
+            ) : (
+              <FullCourseDetailView
+                config={fullCourseConfig}
+                userProfile={userProfile}
+                orders={orders}
+                onBack={() => handleNavigateScreen('home')}
+                onEnrollCourse={handleEnrollFullCourse}
+                onOpenAuth={(mode) => {
+                  setAuthInitialMode(mode || 'login');
+                  setIsAuthOpen(true);
+                }}
+                onOpenSupport={() => setIsSupportOpen(true)}
+              />
+            )
           )}
 
           {/* ================= 5. ACCOUNT PROFILE SCREEN ================= */}
@@ -903,7 +973,7 @@ export default function App() {
               onOpenPdfLibrary={() => setCurrentScreen('pdfs')}
               onOpenNeetPass={() => {
                 setSelectedFormat('pdf');
-                setCurrentScreen('neet-pass');
+                setCurrentScreen(useSimplePdfLayout ? 'format-listing' : 'neet-pass');
               }}
               onOpenFullCourse={() => handleNavigateScreen('neet-full-course')}
               isAdmin={isAdmin}
@@ -942,6 +1012,7 @@ export default function App() {
               </div>
             )
           )}
+          </ErrorBoundary>
         </main>
 
         {/* Fixed Bottom Navigation (Hidden during CBT exam) */}
@@ -1042,7 +1113,7 @@ export default function App() {
           }}
           onOpenDigitalLibrary={() => {
             setSelectedFormat('pdf');
-            setCurrentScreen('neet-pass');
+            setCurrentScreen(useSimplePdfLayout ? 'format-listing' : 'neet-pass');
           }}
         />
 

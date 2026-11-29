@@ -19,7 +19,7 @@ export const MockTestShareModal: React.FC<MockTestShareModalProps> = ({
 
   // Construct unique URL for the mock test
   const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://neetmbbsdoctorsstore.com';
-  const shareUrl = `${baseUrl}/mock-tests?testId=${encodeURIComponent(test.id)}`;
+  const shareUrl = `${baseUrl}/?testId=${encodeURIComponent(test.id)}`;
 
   const shareTitle = `${test.title} - NEET MBBS Doctors Store`;
   const shareText = `🎯 Take this NEET Mock Test: "${test.title}"\n⏱️ Duration: ${test.durationMinutes} mins | 📝 ${test.totalQuestions} Questions | Marks: ${test.maxMarks}\nPractice with official NTA timer, negative marking (+4/-1), and All India rank predictor!`;
@@ -63,16 +63,8 @@ export const MockTestShareModal: React.FC<MockTestShareModalProps> = ({
     }
   };
 
-  const handleWhatsAppShare = () => {
-    const waText = encodeURIComponent(`${shareText}\n\n👉 Test Link: ${shareUrl}`);
-    window.open(`https://api.whatsapp.com/send?text=${waText}`, '_blank');
-  };
-
-  const handleTelegramShare = () => {
-    const tgText = encodeURIComponent(shareText);
-    const tgUrl = encodeURIComponent(shareUrl);
-    window.open(`https://t.me/share/url?url=${tgUrl}&text=${tgText}`, '_blank');
-  };
+  const whatsappShareUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(`${shareText}\n\nTest Link: ${shareUrl}`)}`;
+  const telegramShareUrl = `https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(shareText)}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150">
@@ -154,25 +146,27 @@ export const MockTestShareModal: React.FC<MockTestShareModalProps> = ({
           </div>
         </div>
 
-        {/* Social Share Buttons */}
+        {/* Social Share Links */}
         <div className="grid grid-cols-2 gap-2 pt-1">
-          <button
-            type="button"
-            onClick={handleWhatsAppShare}
-            className="flex items-center justify-center gap-2 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+          <a
+            href={whatsappShareUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
           >
             <MessageCircle className="w-4 h-4 fill-white" />
             <span>WhatsApp</span>
-          </button>
+          </a>
 
-          <button
-            type="button"
-            onClick={handleTelegramShare}
-            className="flex items-center justify-center gap-2 py-2.5 px-3 bg-sky-500 hover:bg-sky-600 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+          <a
+            href={telegramShareUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[44px] flex items-center justify-center gap-2 py-2.5 px-3 bg-sky-500 hover:bg-sky-600 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
           >
             <Send className="w-4 h-4 fill-white" />
             <span>Telegram</span>
-          </button>
+          </a>
         </div>
 
         {/* Native Mobile Share Button if supported */}

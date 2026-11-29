@@ -69,6 +69,7 @@ interface SoftCopyPdfPortalProps {
   onBackToHome?: () => void;
   initialTab?: 'pass' | 'library' | 'free' | 'dashboard';
   initialSubject?: 'Biology' | 'Chemistry' | 'Physics';
+  hideDigitalPassPlans?: boolean;
 }
 
 export const SoftCopyPdfPortal: React.FC<SoftCopyPdfPortalProps> = ({
@@ -82,10 +83,18 @@ export const SoftCopyPdfPortal: React.FC<SoftCopyPdfPortalProps> = ({
   onOpenInvoice,
   onBackToHome,
   initialTab = 'pass',
-  initialSubject = 'Biology'
+  initialSubject = 'Biology',
+  hideDigitalPassPlans = false
 }) => {
   // Navigation & Filter States
-  const [activeTab, setActiveTab] = useState<'pass' | 'library' | 'free' | 'dashboard'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'pass' | 'library' | 'free' | 'dashboard'>(
+    hideDigitalPassPlans && initialTab === 'pass' ? 'library' : initialTab
+  );
+  useEffect(() => {
+    if (hideDigitalPassPlans && activeTab === 'pass') {
+      setActiveTab('library');
+    }
+  }, [hideDigitalPassPlans, activeTab]);
   const [selectedSubject, setSelectedSubject] = useState<'Biology' | 'Chemistry' | 'Physics'>(initialSubject);
   const [selectedMaterialType, setSelectedMaterialType] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
@@ -276,22 +285,24 @@ export const SoftCopyPdfPortal: React.FC<SoftCopyPdfPortalProps> = ({
             </p>
           </div>
 
-          {/* ================= 4 MAIN NAV TABS ================= */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 pt-1">
-            {/* Tab 1: NEET Success Pass */}
-            <button
-              type="button"
-              id="tab-btn-success-pass"
-              onClick={() => setActiveTab('pass')}
-              className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-2xl font-black text-xs transition-all cursor-pointer ${
-                activeTab === 'pass'
-                  ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-md shadow-orange-500/20 scale-[1.02]'
-                  : 'bg-white/10 hover:bg-white/15 text-slate-200 border border-white/10'
-              }`}
-            >
-              <Crown className="w-4 h-4 text-yellow-300" />
-              <span>NEET Success Pass</span>
-            </button>
+          {/* ================= MAIN NAV TABS ================= */}
+          <div className={`grid grid-cols-2 ${hideDigitalPassPlans ? 'sm:grid-cols-3' : 'sm:grid-cols-4'} gap-1.5 pt-1`}>
+            {/* Tab 1: NEET Success Pass (Hidden when Admin disables Digital Pass plans) */}
+            {!hideDigitalPassPlans && (
+              <button
+                type="button"
+                id="tab-btn-success-pass"
+                onClick={() => setActiveTab('pass')}
+                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-2xl font-black text-xs transition-all cursor-pointer ${
+                  activeTab === 'pass'
+                    ? 'bg-gradient-to-r from-amber-500 to-orange-500 text-white shadow-md shadow-orange-500/20 scale-[1.02]'
+                    : 'bg-white/10 hover:bg-white/15 text-slate-200 border border-white/10'
+                }`}
+              >
+                <Crown className="w-4 h-4 text-yellow-300" />
+                <span>NEET Success Pass</span>
+              </button>
+            )}
 
             {/* Tab 2: Digital Library */}
             <button
@@ -344,7 +355,7 @@ export const SoftCopyPdfPortal: React.FC<SoftCopyPdfPortalProps> = ({
       {/* ========================================================================= */}
       {/* 2. SECTION 1: NEET SUCCESS PASS */}
       {/* ========================================================================= */}
-      {activeTab === 'pass' && (
+      {!hideDigitalPassPlans && activeTab === 'pass' && (
         <div id="neet-success-pass-section" className="space-y-4 animate-in fade-in duration-200">
           
           {/* Billing Cycle Switcher */}

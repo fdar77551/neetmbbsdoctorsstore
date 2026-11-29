@@ -27,6 +27,7 @@ interface HeaderProps {
   isHomeView?: boolean;
   currentScreen?: string;
   onNavigate?: (screen: any) => void;
+  hideDigitalPassSection?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -41,7 +42,8 @@ export const Header: React.FC<HeaderProps> = ({
   isAdmin,
   onSelectFormat,
   currentScreen = 'home',
-  onNavigate
+  onNavigate,
+  hideDigitalPassSection = false
 }) => {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
 
@@ -138,13 +140,15 @@ export const Header: React.FC<HeaderProps> = ({
             PDF Notes
           </button>
 
-          <button
-            type="button"
-            onClick={() => onNavigate && onNavigate('neet-pass')}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
-          >
-            NEET Pass
-          </button>
+          {!hideDigitalPassSection && (
+            <button
+              type="button"
+              onClick={() => onNavigate && onNavigate('neet-pass')}
+              className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
+            >
+              NEET Pass
+            </button>
+          )}
         </nav>
 
         {/* Right Actions: Search + Wishlist + Cart + Account */}

@@ -918,10 +918,23 @@ export async function syncDataFromDatabase(): Promise<void> {
       window.dispatchEvent(new Event('neetmbbs_r2_config_updated'));
     }
 
-    // 0.1 Sync Store Config from Firebase
+    // 0.1 Sync Store Config from Backend API (Cloudflare D1 / Node) and Firebase RTDB
+    let hydratedStoreConfig: Record<string, any> | null = null;
+    try {
+      const apiCfgRes = await fetch('/api/db/store-config');
+      if (apiCfgRes.ok && apiCfgRes.headers.get('content-type')?.includes('application/json')) {
+        const apiCfgJson = await apiCfgRes.json();
+        if (apiCfgJson?.config && typeof apiCfgJson.config === 'object') {
+          hydratedStoreConfig = apiCfgJson.config;
+        }
+      }
+    } catch {}
     const remoteStoreConfig = await fetchFromFirebaseRTDBRest('config/store_settings');
-    if (remoteStoreConfig && typeof remoteStoreConfig === 'object') {
-      const merged = { ...DEFAULT_STORE_CONFIG, ...remoteStoreConfig };
+    const resolvedStoreConfig = (remoteStoreConfig && typeof remoteStoreConfig === 'object')
+      ? { ...(hydratedStoreConfig || {}), ...remoteStoreConfig }
+      : hydratedStoreConfig;
+    if (resolvedStoreConfig && typeof resolvedStoreConfig === 'object') {
+      const merged = { ...DEFAULT_STORE_CONFIG, ...resolvedStoreConfig };
       safeSetLocalStorage(STORE_CONFIG_KEY, JSON.stringify(merged));
       window.dispatchEvent(new Event('neetmbbs_store_config_updated'));
     }
@@ -1974,7 +1987,10 @@ export const DEFAULT_STORE_CONFIG: StoreConfig = {
   websiteUrl: 'www.neetmbbsdoctors.store',
   companyLegalName: 'NEETMBBS DOCTORS STORE PRIVATE LIMITED',
   gstin: '01AABCN9876Q1Z5',
-  storeAddress: 'Srinagar, Jammu & Kashmir - 190001, India'
+  storeAddress: 'Srinagar, Jammu & Kashmir - 190001, India',
+  hideDigitalPassSection: false,
+  pdfSimpleLayout: false,
+  hideCoursesSection: false
 };
 
 export function getStoredStoreConfig(): StoreConfig {

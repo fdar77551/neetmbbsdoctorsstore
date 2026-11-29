@@ -12,10 +12,12 @@ import {
   Zap,
   Play,
   Lock,
-  Tag
+  Tag,
+  Download
 } from 'lucide-react';
 import { Product, MockTest, UserProfile } from '../types';
 import { resolveImageUrl } from '../lib/storage';
+import { downloadNotesPdf } from '../lib/pdfDownloader';
 
 // =========================================================================
 // 1. FEATURED MOCK TESTS (Matches Image 1)
@@ -88,54 +90,58 @@ export const FeaturedMockTestsSection: React.FC<FeaturedMockTestsProps> = ({
           </div>
         </div>
       ) : (
-        /* Real Mock Tests Grid */
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        /* Real Mock Tests Full-Width Energetic Grid */
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {publishedTests.map(test => {
             const isFree = test.isFree || test.price === 0;
+            const subj = (test.subject || (test.subjects && test.subjects[0]) || 'Full Syllabus').toLowerCase();
+            const grad = subj.includes('phys')
+              ? 'from-blue-600 via-indigo-600 to-violet-600'
+              : subj.includes('chem')
+              ? 'from-emerald-600 via-teal-600 to-cyan-600'
+              : subj.includes('bio')
+              ? 'from-fuchsia-600 via-purple-600 to-indigo-600'
+              : 'from-orange-500 via-rose-500 to-pink-600';
 
             return (
               <div
                 key={test.id}
                 onClick={() => onSelectTest(test)}
-                className="group relative bg-white rounded-2xl border border-slate-200/90 hover:border-blue-500/80 p-4 shadow-2xs hover:shadow-md transition-all duration-200 cursor-pointer flex flex-col justify-between"
+                className="group relative bg-white rounded-2xl border border-slate-200/90 hover:border-blue-400 shadow-sm hover:shadow-lg transition-all duration-200 cursor-pointer flex flex-col justify-between overflow-hidden"
               >
                 <div>
-                  <div className="flex items-center justify-between gap-1 mb-2">
-                    <span className="text-[9.5px] font-black uppercase px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-100">
+                  <div className={`bg-gradient-to-r ${grad} px-4 py-2.5 text-white flex items-center justify-between gap-2`}>
+                    <span className="text-xs font-bold tracking-wide truncate">
                       {test.subject || (test.subjects && test.subjects[0]) || 'Full Syllabus'}
                     </span>
-                    {isFree ? (
-                      <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        100% Free
-                      </span>
-                    ) : (
-                      <span className="text-xs font-black text-slate-900 font-['Outfit',sans-serif]">
-                        ₹{test.price}
-                      </span>
-                    )}
+                    <span className="text-xs font-black bg-black/20 px-2 py-0.5 rounded-lg shrink-0 tabular-nums">
+                      {isFree ? 'Free' : `₹${test.price}`}
+                    </span>
                   </div>
 
-                  <h3 className="text-sm font-black text-slate-900 group-hover:text-blue-600 transition leading-snug line-clamp-2">
-                    {test.title}
-                  </h3>
+                  <div className="p-4 space-y-2.5">
+                    <h3 className="text-sm sm:text-base font-black text-slate-900 group-hover:text-blue-600 transition leading-snug line-clamp-2 font-['Outfit',sans-serif]">
+                      {test.title}
+                    </h3>
 
-                  <div className="flex items-center gap-3 text-[11px] text-slate-500 font-medium mt-3 pt-2.5 border-t border-slate-100">
-                    <span>{test.totalQuestions} Qs</span>
-                    <span>•</span>
-                    <span>{test.durationMinutes} Mins</span>
-                    <span>•</span>
-                    <span>{test.maxMarks || 720} Marks</span>
+                    <div className="flex items-center gap-2 text-xs text-slate-600 font-semibold tabular-nums">
+                      <span>{test.totalQuestions} Qs</span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      <span>{test.durationMinutes} Mins</span>
+                      <span aria-hidden="true" className="text-slate-300">·</span>
+                      <span>{test.maxMarks || 720} Marks</span>
+                    </div>
                   </div>
                 </div>
 
-                <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-between">
-                  <span className="text-[10px] text-slate-400 font-medium">NEET CBT</span>
+                <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
+                  <span className="text-xs text-slate-500 font-semibold">NTA CBT Mode</span>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-black rounded-xl shadow-2xs transition"
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r ${grad} text-white text-xs font-black rounded-xl shadow-xs transition`}
                   >
-                    <span>Attempt Now</span>
-                    <ArrowRight className="w-3 h-3" />
+                    <span>{isFree ? 'Start Free' : 'Attempt Now'}</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
@@ -380,15 +386,17 @@ export const DigitalStudyMaterialSection: React.FC<DigitalStudyMaterialProps> = 
   onOpenPdfReader,
   onViewAll
 }) => {
-  // If admin has selected specific PDFs, use them; otherwise, default to first 3-4 PDFs
+  // If admin has selected specific PDFs, use them; otherwise, default to first 4 non-pass PDFs
   const pdfs = React.useMemo(() => {
-    const allPdfs = products.filter(p => p.type === 'pdf');
+    const allPdfs = products.filter(p => p.type === 'pdf' && !p.id.startsWith('pass-'));
     if (featuredPdfIds && featuredPdfIds.length > 0) {
       const selected = allPdfs.filter(p => featuredPdfIds.includes(p.id));
       if (selected.length > 0) return selected;
     }
     return allPdfs.slice(0, 4);
   }, [products, featuredPdfIds]);
+
+  const [downloadingPdfId, setDownloadingPdfId] = useState<string | null>(null);
 
   if (pdfs.length === 0) return null;
 
@@ -415,10 +423,12 @@ export const DigitalStudyMaterialSection: React.FC<DigitalStudyMaterialProps> = 
         </button>
       </div>
 
-      {/* 2-per-horizontal-row Flipkart Grid of PDFs */}
+      {/* 2-per-horizontal-row Grid of PDFs */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 lg:grid-cols-4">
         {pdfs.map(pdf => {
+          const isFree = pdf.price === 0 || Boolean(pdf.isFreeResource);
           const isPurchased = purchasedProductIds.includes(pdf.id);
+          const canDownload = isFree || isPurchased;
 
           return (
             <div
@@ -431,9 +441,9 @@ export const DigitalStudyMaterialSection: React.FC<DigitalStudyMaterialProps> = 
                 <div className="relative aspect-[4/3] rounded-lg sm:rounded-xl overflow-hidden bg-slate-100 mb-1.5 sm:mb-2.5 flex items-center justify-center">
                   <PdfCoverThumbnail pdf={pdf} />
 
-                  {/* PDF Pill Tag */}
-                  <div className="absolute top-1 left-1 sm:top-1.5 sm:left-1.5 bg-rose-600 text-white text-[7.5px] sm:text-[8px] font-black px-1.5 py-0.2 sm:py-0.5 rounded shadow-2xs uppercase">
-                    PDF
+                  {/* PDF Tag */}
+                  <div className={`absolute top-1 left-1 sm:top-1.5 sm:left-1.5 ${isFree ? 'bg-emerald-600' : 'bg-rose-600'} text-white text-[7.5px] sm:text-[8px] font-black px-1.5 py-0.2 sm:py-0.5 rounded shadow-2xs uppercase`}>
+                    {isFree ? 'FREE PDF' : 'PDF'}
                   </div>
                 </div>
 
@@ -442,43 +452,73 @@ export const DigitalStudyMaterialSection: React.FC<DigitalStudyMaterialProps> = 
                   {pdf.title}
                 </h3>
                 <span className="text-[9.5px] sm:text-[10.5px] text-slate-500 font-medium block truncate mt-0.5">
-                  {pdf.category} • Notes
+                  {pdf.category} · Notes
                 </span>
 
-                {/* Price & Status matching Image 1 */}
+                {/* Price & Status */}
                 <div className="flex items-center justify-between gap-1 mt-2 sm:mt-2.5 pt-1.5 sm:pt-2 border-t border-slate-100">
-                  <span className="text-xs sm:text-sm font-black text-slate-900 font-['Outfit',sans-serif]">
-                    ₹ {pdf.price}
+                  <span className={`text-xs sm:text-sm font-black font-['Outfit',sans-serif] tabular-nums ${isFree ? 'text-emerald-700' : 'text-slate-900'}`}>
+                    {isFree ? 'FREE' : `₹ ${pdf.price}`}
                   </span>
 
                   {isPurchased ? (
-                    <span className="inline-flex items-center gap-0.5 sm:gap-1 text-[8px] sm:text-[9px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 sm:px-2 py-0.5 rounded-full">
-                      <CheckCircle2 className="w-2.5 h-2.5" />
-                      <span>Purchased</span>
+                    <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-emerald-700">
+                      <CheckCircle2 className="w-3 h-3" />
+                      <span>Owned</span>
+                    </span>
+                  ) : isFree ? (
+                    <span className="text-[9px] sm:text-[10px] text-emerald-700 font-bold">
+                      Free Download
                     </span>
                   ) : (
                     <span className="text-[9px] sm:text-[10px] text-slate-400 font-medium">
-                      Instant Access
+                      Instant PDF
                     </span>
                   )}
                 </div>
               </div>
 
-              {/* Action Button: View PDF (if purchased) or Buy Now matching Image 1 */}
+              {/* Action Button: Download + View (if Free or Purchased) or Buy Now */}
               <div className="pt-2 sm:pt-3">
-                {isPurchased ? (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (pdf.pdfUrl) onOpenPdfReader(pdf.pdfUrl, pdf.title);
-                      else onSelectProduct(pdf);
-                    }}
-                    className="w-full inline-flex items-center justify-center gap-1 sm:gap-1.5 py-1.5 sm:py-2 px-2 sm:px-3 bg-white hover:bg-blue-50 border border-blue-400 text-blue-600 text-[10.5px] sm:text-xs font-black rounded-lg sm:rounded-xl shadow-2xs transition-all cursor-pointer"
-                  >
-                    <Eye className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                    <span>View PDF</span>
-                  </button>
+                {canDownload ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={downloadingPdfId === pdf.id}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        setDownloadingPdfId(pdf.id);
+                        try {
+                          await downloadNotesPdf({
+                            id: pdf.id,
+                            title: pdf.title,
+                            author: pdf.author,
+                            category: pdf.category,
+                            pdfUrl: pdf.pdfUrl
+                          });
+                        } finally {
+                          setDownloadingPdfId(null);
+                        }
+                      }}
+                      className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 sm:py-2 px-2 bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] sm:text-xs font-black rounded-lg sm:rounded-xl shadow-2xs transition cursor-pointer disabled:opacity-60"
+                    >
+                      <Download className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                      <span>{downloadingPdfId === pdf.id ? 'Saving...' : 'Download'}</span>
+                    </button>
+                    {pdf.pdfUrl && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenPdfReader(pdf.pdfUrl!, pdf.title);
+                        }}
+                        className="p-1.5 sm:p-2 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg sm:rounded-xl border border-blue-200 transition cursor-pointer"
+                        title="Read PDF"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   <button
                     type="button"

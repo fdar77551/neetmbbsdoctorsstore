@@ -26,6 +26,7 @@ export interface Env {
   RAZORPAY_KEY_SECRET?: string;
   ALLOW_SANDBOX_PAYMENTS?: string;
   VITE_GEMINI_API_KEY?: string;
+  PARSER_BACKEND_URL?: string;
 }
 
 const R2_FALLBACK_BASE = 'https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev';
@@ -99,6 +100,91 @@ function jsonResponse(data: any, status = 200) {
       ...CORS_HEADERS
     }
   });
+}
+
+async function proxyToParserBackend(request: Request, url: URL, env: Env): Promise<Response | null> {
+  const rawBase = (env.PARSER_BACKEND_URL || '').trim().replace(/\/+$/, '');
+  if (!rawBase) return null;
+
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(`${url.pathname}${url.search}`, `${rawBase}/`);
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'Invalid PARSER_BACKEND_URL configured in Cloudflare Worker Variables. Must be a full https:// URL (no trailing slash).'
+      },
+      502
+    );
+  }
+
+  if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'PARSER_BACKEND_URL must use https:// (or http:// for local tunnels).'
+      },
+      502
+    );
+  }
+
+  // Prevent infinite proxy loop if PARSER_BACKEND_URL points back to this Worker
+  if (targetUrl.hostname.toLowerCase() === url.hostname.toLowerCase()) {
+    return jsonResponse(
+      {
+        success: false,
+        error: 'PARSER_BACKEND_URL cannot point to this Cloudflare Worker domain itself. Point it to your Node.js server (e.g., Google Cloud Run, Render, or Railway).'
+      },
+      502
+    );
+  }
+
+  const forwardHeaders = new Headers();
+  const skipHeaders = new Set([
+    'host',
+    'connection',
+    'keep-alive',
+    'transfer-encoding',
+    'cf-connecting-ip',
+    'cf-ipcountry',
+    'cf-ray',
+    'cf-visitor',
+    'x-forwarded-host',
+    'x-forwarded-proto'
+  ]);
+  request.headers.forEach((value, key) => {
+    if (!skipHeaders.has(key.toLowerCase())) {
+      forwardHeaders.set(key, value);
+    }
+  });
+
+  try {
+    const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
+    const upstreamRes = await fetch(targetUrl.toString(), {
+      method: request.method,
+      headers: forwardHeaders,
+      body: hasBody ? request.body : undefined,
+      redirect: 'manual'
+    });
+
+    const respHeaders = new Headers(upstreamRes.headers);
+    Object.entries(CORS_HEADERS).forEach(([k, v]) => respHeaders.set(k, v));
+
+    return new Response(upstreamRes.body, {
+      status: upstreamRes.status,
+      statusText: upstreamRes.statusText,
+      headers: respHeaders
+    });
+  } catch (err: any) {
+    return jsonResponse(
+      {
+        success: false,
+        error: `Failed to reach Node.js parser backend (${targetUrl.origin}): ${err?.message || 'Network error'}. Verify PARSER_BACKEND_URL is online and reachable.`
+      },
+      502
+    );
+  }
 }
 
 function isAdminAuthorized(request: Request, body?: any): { ok: boolean; email?: string } {
@@ -823,7 +909,8 @@ export default {
           settings,
           status: {
             mistralConfigured: Boolean(env.MISTRAL_API_KEY),
-            geminiConfigured: Boolean(env.GEMINI_API_KEY)
+            geminiConfigured: Boolean(env.GEMINI_API_KEY),
+            parserBackendConfigured: Boolean((env.PARSER_BACKEND_URL || '').trim())
           }
         });
       }
@@ -854,6 +941,8 @@ export default {
 
         const jobRow: any = await db.prepare(`SELECT * FROM parser2_jobs WHERE id = ?`).bind(jobId).first();
         if (!jobRow && request.method !== 'DELETE') {
+          const proxiedMissing = await proxyToParserBackend(request, url, env);
+          if (proxiedMissing) return proxiedMissing;
           return jsonResponse({ success: false, error: 'Job not found' }, 404);
         }
         const job = mapJobRow(jobRow);
@@ -1522,7 +1611,134 @@ export default {
         return jsonResponse({ success: true, reviews });
       }
 
-      // Unimplemented multipart PDF upload on Worker returns explicit actionable error rather than HTML
+      // -------------------------------------------------------------
+      // STORE CONFIG (Visibility Toggles, Simple PDF Layout, Contacts)
+      // -------------------------------------------------------------
+      if (pathname === '/api/db/store-config' || pathname === '/api/db/config') {
+        if (request.method === 'GET') {
+          const row: any = await db
+            .prepare(`SELECT value FROM store_config WHERE key = ?1`)
+            .bind('store_settings')
+            .first();
+          let config: any = null;
+          if (row?.value) {
+            try { config = JSON.parse(row.value); } catch {}
+          }
+          if (!config) {
+            const rtdbCfg = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/config/store_settings.json`);
+            if (rtdbCfg && typeof rtdbCfg === 'object') config = rtdbCfg;
+          }
+          return jsonResponse({ success: true, config });
+        }
+        if (request.method === 'POST') {
+          const body: any = await request.json();
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid store config payload' }, 400);
+          }
+          const existingRow: any = await db
+            .prepare(`SELECT value FROM store_config WHERE key = ?1`)
+            .bind('store_settings')
+            .first();
+          let existing: any = {};
+          if (existingRow?.value) {
+            try { existing = JSON.parse(existingRow.value) || {}; } catch {}
+          }
+          const merged = { ...existing, ...body };
+          const now = new Date().toISOString();
+          await db
+            .prepare(`INSERT OR REPLACE INTO store_config (key, value, updated_at) VALUES (?1, ?2, ?3)`)
+            .bind('store_settings', JSON.stringify(merged), now)
+            .run();
+          await putRtdbJson('config/store_settings', merged);
+          return jsonResponse({ success: true, config: merged });
+        }
+      }
+
+      // -------------------------------------------------------------
+      // ADMIN ERROR REPORTS (Auto-Reported CBT & Runtime Issues)
+      // -------------------------------------------------------------
+      if (pathname === '/api/admin/error-reports') {
+        if (request.method === 'GET') {
+          const row: any = await db
+            .prepare(`SELECT value FROM store_config WHERE key = ?1`)
+            .bind('site_error_reports')
+            .first();
+          let reports: any[] = [];
+          if (row?.value) {
+            try {
+              const parsed = JSON.parse(row.value);
+              if (Array.isArray(parsed)) reports = parsed;
+            } catch {}
+          }
+          if (reports.length === 0) {
+            const rtdbReports = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/config/error_reports.json`);
+            if (Array.isArray(rtdbReports)) reports = rtdbReports.filter(Boolean);
+          }
+          return jsonResponse({ success: true, reports });
+        }
+        if (request.method === 'POST') {
+          const body: any = await request.json();
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid error report payload' }, 400);
+          }
+          const row: any = await db
+            .prepare(`SELECT value FROM store_config WHERE key = ?1`)
+            .bind('site_error_reports')
+            .first();
+          let existing: any[] = [];
+          if (row?.value) {
+            try {
+              const parsed = JSON.parse(row.value);
+              if (Array.isArray(parsed)) existing = parsed;
+            } catch {}
+          }
+          const report = {
+            id: String(body.id || `err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).slice(0, 80),
+            category: String(body.category || body.type || 'runtime_crash').slice(0, 40),
+            title: String(body.title || 'Site Error').slice(0, 160),
+            message: String(body.message || 'Unexpected error').slice(0, 600),
+            details: body.details ? String(body.details).slice(0, 1500) : undefined,
+            testId: body.testId ? String(body.testId).slice(0, 100) : undefined,
+            testTitle: body.testTitle ? String(body.testTitle).slice(0, 160) : undefined,
+            screen: body.screen ? String(body.screen).slice(0, 200) : undefined,
+            url: body.url ? String(body.url).slice(0, 300) : undefined,
+            userEmail: body.userEmail ? String(body.userEmail).slice(0, 120) : undefined,
+            timestamp: String(body.timestamp || new Date().toISOString()).slice(0, 50),
+            resolved: Boolean(body.resolved)
+          };
+          const next = [report, ...existing.filter((r: any) => r?.id !== report.id)].slice(0, 50);
+          const now = new Date().toISOString();
+          await db
+            .prepare(`INSERT OR REPLACE INTO store_config (key, value, updated_at) VALUES (?1, ?2, ?3)`)
+            .bind('site_error_reports', JSON.stringify(next), now)
+            .run();
+          await putRtdbJson('config/error_reports', next);
+          return jsonResponse({ success: true, report, total: next.length });
+        }
+        if (request.method === 'DELETE') {
+          const now = new Date().toISOString();
+          await db
+            .prepare(`INSERT OR REPLACE INTO store_config (key, value, updated_at) VALUES (?1, ?2, ?3)`)
+            .bind('site_error_reports', '[]', now)
+            .run();
+          await putRtdbJson('config/error_reports', []);
+          return jsonResponse({ success: true, reports: [] });
+        }
+      }
+
+      // Forward Node.js-only Parser 2.0/3.0 routes (multipart PDF upload, recrop, re-extract,
+      // manual import, figure upload, pause/resume/retry) to the configured Node.js parser backend
+      if (pathname.startsWith('/api/parser2/')) {
+        const proxied = await proxyToParserBackend(request, url, env);
+        if (proxied) return proxied;
+
+        return jsonResponse({
+          success: false,
+          error: `Endpoint ${request.method} ${pathname} requires the Node.js background parser service. Set PARSER_BACKEND_URL in Cloudflare Worker Variables (pointing to your Cloud Run / Render / Railway Node server) and redeploy, or upload PDFs from your Node/Cloud Run admin URL (shared Cloudflare D1 & R2 sync automatically).`
+        }, 404);
+      }
+
+      // Unimplemented route on Worker returns explicit JSON error rather than HTML
       return jsonResponse({
         success: false,
         error: `Endpoint ${request.method} ${pathname} requires the Node.js background parser service or is not yet enabled on Cloudflare Workers.`
