@@ -13,7 +13,7 @@ import {
   Eye
 } from 'lucide-react';
 import { Product, ProductType } from '../types';
-import { resolveImageUrl } from '../lib/storage';
+import { resolveImageUrl, isProductPubliclyVisible } from '../lib/storage';
 import { downloadNotesPdf } from '../lib/pdfDownloader';
 
 interface FormatListingViewProps {
@@ -45,9 +45,10 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [failedImageIds, setFailedImageIds] = useState<Record<string, boolean>>({});
 
-  // Filter products strictly by format (exclude pass-* dummy subscription plans from simple book/PDF grid)
+  // Filter products strictly by public visibility and format (exclude pass-* dummy subscription plans from simple book/PDF grid)
   const formatProducts = useMemo(() => {
     return products.filter(product => {
+      if (!isProductPubliclyVisible(product)) return false;
       if (product.id.startsWith('pass-')) return false;
       return product.type === initialFormat;
     });

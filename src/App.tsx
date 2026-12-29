@@ -21,7 +21,9 @@ import {
   sortProductsNewestFirst,
   migrateExistingProductsToR2Cdn,
   hasUserPurchasedProduct,
-  getStoredStoreConfig
+  getStoredStoreConfig,
+  isProductPubliclyVisible,
+  refreshProductsFromDatabase
 } from './lib/storage';
 import { auth, onAuthStateChanged, isUserAdmin, fbSignOut } from './lib/firebase';
 import { Header } from './components/Header';
@@ -70,6 +72,16 @@ import {
 import { CheckCircle2, Package } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { reportSiteError } from './lib/errorReporter';
+import { FreeTrialPopup } from './components/FreeTrialPopup';
+import { FreeTrialConfig } from './types';
+import {
+  DEFAULT_FREE_TRIAL_CONFIG,
+  authorizeFreeTrialStart,
+  fetchFreeTrialState,
+  markFreeTrialPopupDismissed,
+  recordFreeTrialAttempt,
+  shouldShowFreeTrialPopup
+} from './lib/freeTrialData';
 
 export default function App() {
   // Navigation & View States
@@ -84,6 +96,18 @@ export default function App() {
   const [isLeaderboardOpen, setIsLeaderboardOpen] = useState(false);
   const [leaderboardMockTest, setLeaderboardMockTest] = useState<MockTest | null>(null);
   const [mockTestsList, setMockTestsList] = useState<MockTest[]>(() => getStoredMockTests());
+
+  // Free Trial Promotional Popup States
+  const [freeTrialConfig, setFreeTrialConfig] = useState<FreeTrialConfig>({ ...DEFAULT_FREE_TRIAL_CONFIG });
+  const [freeTrialTest, setFreeTrialTest] = useState<MockTest | null>(null);
+  const [isFreeTrialPopupOpen, setIsFreeTrialPopupOpen] = useState(false);
+  const [isStartingFreeTrial, setIsStartingFreeTrial] = useState(false);
+  const [freeTrialError, setFreeTrialError] = useState<string | null>(null);
+  const [activeTrialSession, setActiveTrialSession] = useState<{
+    trialAttemptId: string;
+    testId: string;
+    durationOverrideMinutes: number | null;
+  } | null>(null);
 
   // NEET Full Course State
   const [fullCourseConfig, setFullCourseConfig] = useState<NeetFullCourseConfig>(() => getFullCourseConfig());
@@ -133,7 +157,7 @@ export default function App() {
       const urlParams = new URLSearchParams(window.location.search);
       const sharedProdId = urlParams.get('product') || (window.location.hash.startsWith('#product-') ? window.location.hash.replace('#product-', '') : null);
       if (sharedProdId) {
-        const found = loadedProducts.find(p => p.id === sharedProdId);
+        const found = loadedProducts.find(p => p.id === sharedProdId && isProductPubliclyVisible(p));
         if (found) {
           setSelectedProduct(found);
         }
@@ -206,6 +230,9 @@ export default function App() {
         setMockTestsList(synced);
       }
     }).catch(() => {});
+
+    // Initial authoritative sync for products from D1/backend API
+    refreshProductsFromDatabase('all').catch(() => {});
 
     // Initial background sync with backend course endpoint
     syncFullCourseConfigFromBackend(isUserAdmin(userProfile?.email)).then(cfg => {
@@ -286,6 +313,7 @@ export default function App() {
   };
 
   const isAdmin = isUserAdmin(userProfile?.email);
+  const publicProducts = useMemo(() => products.filter(isProductPubliclyVisible), [products]);
 
   // Cart Handlers
   const handleAddToCart = (product: Product) => {
@@ -483,11 +511,77 @@ export default function App() {
 
   const handleNavigateScreen = (screen: ActiveNavScreen) => {
     setCurrentScreen(screen);
+    if (screen === 'home' || screen === 'format-listing' || screen === 'neet-pass' || screen === 'admin' || screen === 'wishlist' || screen === 'pdfs') {
+      refreshProductsFromDatabase('all').catch(() => {});
+    }
     const path = screen === 'home' ? '/' : `/${screen}`;
     if (window.location.pathname !== path) {
       window.history.pushState({ screen }, '', path);
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  // Auto-load & show Free Trial popup on Home and Mock Tests screens only
+  useEffect(() => {
+    if (currentScreen !== 'home' && currentScreen !== 'mock-tests') {
+      setIsFreeTrialPopupOpen(false);
+      return;
+    }
+    let cancelled = false;
+    fetchFreeTrialState()
+      .then(res => {
+        if (cancelled) return;
+        setFreeTrialConfig(res.config);
+        setFreeTrialTest(res.test);
+        if (res.available && res.test && shouldShowFreeTrialPopup(res.config, currentScreen)) {
+          setFreeTrialError(null);
+          setIsFreeTrialPopupOpen(true);
+        } else {
+          setIsFreeTrialPopupOpen(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIsFreeTrialPopupOpen(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentScreen]);
+
+  const handleCloseFreeTrialPopup = () => {
+    markFreeTrialPopupDismissed(freeTrialConfig);
+    setFreeTrialError(null);
+    setIsFreeTrialPopupOpen(false);
+  };
+
+  const handleStartFreeTrial = async (test: MockTest) => {
+    setIsStartingFreeTrial(true);
+    setFreeTrialError(null);
+    try {
+      const authRes = await authorizeFreeTrialStart(test.id, userProfile);
+      if (!authRes.authorized || !authRes.trialAttemptId) {
+        setFreeTrialError(authRes.error || 'This free trial test is currently unavailable.');
+        return;
+      }
+      markFreeTrialPopupDismissed(freeTrialConfig);
+      setIsFreeTrialPopupOpen(false);
+      setActiveTrialSession({
+        trialAttemptId: authRes.trialAttemptId,
+        testId: (authRes.test || test).id,
+        durationOverrideMinutes: authRes.durationOverrideMinutes ?? null
+      });
+      setActiveMockTest(authRes.test || test);
+      setActiveMockTestAttempt(null);
+      setCurrentScreen('mock-test-cbt');
+      if (window.location.pathname !== '/mock-tests/cbt') {
+        window.history.pushState({ screen: 'mock-test-cbt' }, '', '/mock-tests/cbt');
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    } catch (err: any) {
+      setFreeTrialError(err?.message || 'Unable to start free trial right now.');
+    } finally {
+      setIsStartingFreeTrial(false);
+    }
   };
 
   // Mock Test System Handlers
@@ -502,7 +596,9 @@ export default function App() {
       return;
     }
 
+    setActiveTrialSession(null);
     setActiveMockTest(test);
+    setActiveMockTestAttempt(null);
     setCurrentScreen('mock-test-cbt');
     if (window.location.pathname !== '/mock-tests/cbt') {
       window.history.pushState({ screen: 'mock-test-cbt' }, '', '/mock-tests/cbt');
@@ -548,13 +644,35 @@ export default function App() {
   };
 
   const handleSubmitMockTest = (attempt: MockTestAttempt) => {
+    const isTrial = Boolean(attempt.isTrialAttempt || (activeTrialSession && activeTrialSession.testId === attempt.testId));
     setActiveMockTestAttempt(attempt);
     setCurrentScreen('mock-test-result');
     if (window.location.pathname !== '/mock-tests/result') {
       window.history.pushState({ screen: 'mock-test-result' }, '', '/mock-tests/result');
     }
-    showToast('Mock Test Submitted! Viewing Scorecard 📊');
+    showToast(isTrial ? 'Free Trial Submitted! Viewing Scorecard 📊' : 'Mock Test Submitted! Viewing Scorecard 📊');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (isTrial) {
+      recordFreeTrialAttempt({
+        id: attempt.trialAttemptId || activeTrialSession?.trialAttemptId || attempt.id,
+        testId: attempt.testId,
+        testTitle: activeMockTest?.title || attempt.testTitle || 'Free Trial Test',
+        userId: userProfile?.uid || attempt.userId || 'guest-trial-user',
+        userEmail: userProfile?.email || attempt.userEmail || '',
+        userName: userProfile?.displayName || userProfile?.name || attempt.userName || 'NEET Aspirant',
+        status: attempt.status === 'timed_out' ? 'timed_out' : 'submitted',
+        startedAt: attempt.startedAt,
+        submittedAt: attempt.submittedAt || new Date().toISOString(),
+        score: attempt.score,
+        correctCount: attempt.correctCount,
+        incorrectCount: attempt.incorrectCount,
+        unansweredCount: attempt.unansweredCount,
+        accuracy: attempt.accuracy,
+        timeSpentSeconds: attempt.timeSpentSeconds
+      }).catch(() => {});
+      setActiveTrialSession(null);
+    }
 
     // Send Telegram Admin Alert
     fetch('/api/telegram/notify-event', {
@@ -562,10 +680,11 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         eventType: 'mock_test_completed',
-        title: activeMockTest?.title || 'NEET Mock Test',
+        title: `${isTrial ? '[FREE TRIAL] ' : ''}${activeMockTest?.title || 'NEET Mock Test'}`,
         studentName: userProfile?.displayName || userProfile?.name || 'Enrolled Aspirant',
         studentEmail: userProfile?.email || 'N/A',
         details: {
+          'Type': isTrial ? 'Free Trial Attempt' : 'Standard Mock Test',
           'Test Number': activeMockTest?.testNumber || 'NEET-MOCK',
           'Score': `${attempt.score} / ${activeMockTest?.maxMarks || 720}`,
           'Accuracy': `${attempt.accuracy || 0}%`,
@@ -689,7 +808,7 @@ export default function App() {
 
               {/* 3. Popular Physical Books (Horizontal scroll / desktop grid, chosen by admin) */}
               <PopularPhysicalBooksSection
-                products={products}
+                products={publicProducts}
                 popularBookIds={storeConfig.popularBookIds}
                 onSelectProduct={(p) => setSelectedProduct(p)}
                 onAddToCart={handleAddToCart}
@@ -701,7 +820,7 @@ export default function App() {
 
               {/* 4. Digital Study Material (Horizontal scroll / desktop grid, chosen by admin) */}
               <DigitalStudyMaterialSection
-                products={products}
+                products={publicProducts}
                 featuredPdfIds={storeConfig.featuredPdfIds}
                 purchasedProductIds={purchasedProductIds}
                 onSelectProduct={(p) => setSelectedProduct(p)}
@@ -765,7 +884,13 @@ export default function App() {
                 test={activeMockTest}
                 userProfile={userProfile}
                 onSubmitTest={handleSubmitMockTest}
-                onExitTest={() => handleNavigateScreen('mock-tests')}
+                onExitTest={() => {
+                  setActiveTrialSession(null);
+                  handleNavigateScreen('mock-tests');
+                }}
+                isTrialMode={Boolean(activeTrialSession && activeTrialSession.testId === activeMockTest.id)}
+                trialAttemptId={activeTrialSession && activeTrialSession.testId === activeMockTest.id ? activeTrialSession.trialAttemptId : undefined}
+                durationOverrideMinutes={activeTrialSession && activeTrialSession.testId === activeMockTest.id ? activeTrialSession.durationOverrideMinutes : null}
               />
             </ErrorBoundary>
           )}
@@ -799,7 +924,7 @@ export default function App() {
             <div className="p-2.5 sm:p-4 pb-12">
               {selectedFormat === 'pdf' && !useSimplePdfLayout ? (
                 <SoftCopyPdfPortal
-                  products={products}
+                  products={publicProducts}
                   orders={orders}
                   userProfile={userProfile}
                   onAddToCart={handleAddToCart}
@@ -817,7 +942,7 @@ export default function App() {
               ) : (
                 <FormatListingView
                   initialFormat={selectedFormat}
-                  products={products}
+                  products={publicProducts}
                   wishlist={wishlist}
                   purchasedPdfs={purchasedProductIds}
                   onBackToHome={() => setCurrentScreen('home')}
@@ -838,7 +963,7 @@ export default function App() {
               {useSimplePdfLayout ? (
                 <FormatListingView
                   initialFormat="pdf"
-                  products={products}
+                  products={publicProducts}
                   wishlist={wishlist}
                   purchasedPdfs={purchasedProductIds}
                   onBackToHome={() => setCurrentScreen('home')}
@@ -851,7 +976,7 @@ export default function App() {
                 />
               ) : (
                 <SoftCopyPdfPortal
-                  products={products}
+                  products={publicProducts}
                   orders={orders}
                   userProfile={userProfile}
                   onAddToCart={handleAddToCart}
@@ -874,7 +999,7 @@ export default function App() {
           {currentScreen === 'wishlist' && (
             <WishlistSectionView
               wishlistIds={wishlist}
-              products={products}
+              products={publicProducts}
               onToggleWishlist={handleToggleWishlist}
               onAddToCart={handleAddToCart}
               onInstantBuy={(p) => {
@@ -908,7 +1033,7 @@ export default function App() {
           {currentScreen === 'pdfs' && (
             <PdfPurchasesView
               orders={orders}
-              products={products}
+              products={publicProducts}
               userProfile={userProfile}
               onOpenAuth={(mode) => {
                 setAuthInitialMode(mode || 'login');
@@ -1170,9 +1295,20 @@ export default function App() {
           isOpen={isWishlistOpen}
           onClose={() => setIsWishlistOpen(false)}
           wishlistIds={wishlist}
-          products={products}
+          products={publicProducts}
           onRemoveWishlist={handleToggleWishlist}
           onAddToCart={handleAddToCart}
+        />
+
+        {/* Free Trial Test Promotional Popup */}
+        <FreeTrialPopup
+          isOpen={isFreeTrialPopupOpen && (currentScreen === 'home' || currentScreen === 'mock-tests')}
+          config={freeTrialConfig}
+          test={freeTrialTest}
+          onClose={handleCloseFreeTrialPopup}
+          onStartTrial={handleStartFreeTrial}
+          isStarting={isStartingFreeTrial}
+          errorMessage={freeTrialError}
         />
 
         {/* Toast Notification */}

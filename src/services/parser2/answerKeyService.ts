@@ -51,7 +51,7 @@ export class AnswerKeyService {
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: 55000,
+        timeout: 85000,
         headers: { 'User-Agent': 'aistudio-build' }
       }
     });
@@ -72,7 +72,7 @@ Return JSON array of { questionNumber, rawAnswer, answer }.`;
           'gemini',
           async () => {
             const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(new Error('Answer key OCR deadline guard (40000ms)')), 40000);
+            const timer = setTimeout(() => controller.abort(new Error('Answer key OCR deadline guard (65000ms)')), 65000);
             try {
               return await ai.models.generateContent({
                 model,

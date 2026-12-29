@@ -153,7 +153,7 @@ export function getAdminRequestHeaders(extraHeaders?: Record<string, string>): R
   try {
     let email = auth?.currentUser?.email || '';
     if (!email && typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem('neetmbbs_current_user');
+      const raw = localStorage.getItem('neetmbbs_current_user_v2') || localStorage.getItem('neetmbbs_current_user');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed.email === 'string') {

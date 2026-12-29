@@ -2,6 +2,7 @@ import React from 'react';
 import { ArrowRight, BookOpen, FileText, Sparkles, ChevronRight } from 'lucide-react';
 import { Product, ProductType } from '../types';
 import { ProductCard } from './ProductCard';
+import { isProductPubliclyVisible } from '../lib/storage';
 
 interface HomeProductShowcaseSectionProps {
   type: ProductType;
@@ -36,7 +37,8 @@ export const HomeProductShowcaseSection: React.FC<HomeProductShowcaseSectionProp
   onOpenPdfReader,
   onViewAll
 }) => {
-  const filtered = products.filter(p => p.type === type).slice(0, 4);
+  const visibleTypeProducts = products.filter(p => isProductPubliclyVisible(p) && p.type === type);
+  const filtered = visibleTypeProducts.slice(0, 4);
 
   if (filtered.length === 0) return null;
 
@@ -88,7 +90,7 @@ export const HomeProductShowcaseSection: React.FC<HomeProductShowcaseSectionProp
           onClick={onViewAll}
           className={`inline-flex items-center gap-1 text-xs font-black transition cursor-pointer select-none ${colorStyles.viewAllText}`}
         >
-          <span>View All ({products.filter(p => p.type === type).length})</span>
+          <span>View All ({visibleTypeProducts.length})</span>
           <ChevronRight className="w-4 h-4" />
         </button>
       </div>

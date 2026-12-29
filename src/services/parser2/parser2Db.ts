@@ -339,7 +339,12 @@ export async function ensureParser2D1Tables(): Promise<void> {
     ['lock_expires_at', `ALTER TABLE parser2_jobs ADD COLUMN lock_expires_at TEXT;`],
     ['stalled_at', `ALTER TABLE parser2_jobs ADD COLUMN stalled_at TEXT;`],
     ['stall_reason', `ALTER TABLE parser2_jobs ADD COLUMN stall_reason TEXT;`],
-    ['import_source', `ALTER TABLE parser2_jobs ADD COLUMN import_source TEXT;`]
+    ['import_source', `ALTER TABLE parser2_jobs ADD COLUMN import_source TEXT;`],
+    ['batch_id', `ALTER TABLE parser2_jobs ADD COLUMN batch_id TEXT;`],
+    ['batch_name', `ALTER TABLE parser2_jobs ADD COLUMN batch_name TEXT;`],
+    ['batch_order', `ALTER TABLE parser2_jobs ADD COLUMN batch_order INTEGER;`],
+    ['batch_total', `ALTER TABLE parser2_jobs ADD COLUMN batch_total INTEGER;`],
+    ['batch_created_at', `ALTER TABLE parser2_jobs ADD COLUMN batch_created_at TEXT;`]
   ];
 
   for (const [col, sql] of jobMigrations) {
@@ -469,6 +474,11 @@ function mapD1RowToJob(r: any): Parser2Job {
     stalledAt: r.stalled_at || undefined,
     stallReason: r.stall_reason || undefined,
     importSource: r.import_source || undefined,
+    batchId: r.batch_id || undefined,
+    batchName: r.batch_name || undefined,
+    batchOrder: r.batch_order !== undefined && r.batch_order !== null && Number(r.batch_order) > 0 ? Number(r.batch_order) : undefined,
+    batchTotal: r.batch_total !== undefined && r.batch_total !== null && Number(r.batch_total) > 0 ? Number(r.batch_total) : undefined,
+    batchCreatedAt: r.batch_created_at || undefined,
     createdAt: r.created_at,
     updatedAt: r.updated_at
   };
@@ -892,9 +902,9 @@ export async function saveParser2Job(job: Parser2Job, options?: { syncRemote?: b
     isD1Configured()
       ? ensureParser2D1Tables().then(() =>
           executeD1Query(
-            `INSERT INTO parser2_jobs (id, test_name, subject, chapter, question_range, ocr_engine, gemini_model, enable_gemini_verification, status, current_stage, failed_stage, total_pages, completed_pages, failed_pages, total_questions, questions_detected, questions_saved, saved_verified, verified_questions, review_required_count, figure_count, estimated_cost_usd, retry_count, manually_edited_count, has_answer_key, quality_score, reconciliation_json, quality_breakdown_json, published_test_id, error_message, original_pdf_file_name, source_question_pdf_name, source_solution_pdf_name, last_activity_at, lock_owner_id, lock_expires_at, stalled_at, stall_reason, import_source, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET test_name=excluded.test_name, subject=excluded.subject, chapter=excluded.chapter, status=excluded.status, current_stage=excluded.current_stage, failed_stage=excluded.failed_stage, total_pages=excluded.total_pages, completed_pages=excluded.completed_pages, failed_pages=excluded.failed_pages, total_questions=excluded.total_questions, questions_detected=excluded.questions_detected, questions_saved=excluded.questions_saved, saved_verified=excluded.saved_verified, verified_questions=excluded.verified_questions, review_required_count=excluded.review_required_count, figure_count=excluded.figure_count, estimated_cost_usd=excluded.estimated_cost_usd, retry_count=excluded.retry_count, manually_edited_count=excluded.manually_edited_count, has_answer_key=excluded.has_answer_key, quality_score=excluded.quality_score, reconciliation_json=excluded.reconciliation_json, quality_breakdown_json=excluded.quality_breakdown_json, published_test_id=excluded.published_test_id, error_message=excluded.error_message, last_activity_at=excluded.last_activity_at, lock_owner_id=excluded.lock_owner_id, lock_expires_at=excluded.lock_expires_at, stalled_at=excluded.stalled_at, stall_reason=excluded.stall_reason, import_source=excluded.import_source, updated_at=excluded.updated_at;`,
+            `INSERT INTO parser2_jobs (id, test_name, subject, chapter, question_range, ocr_engine, gemini_model, enable_gemini_verification, status, current_stage, failed_stage, total_pages, completed_pages, failed_pages, total_questions, questions_detected, questions_saved, saved_verified, verified_questions, review_required_count, figure_count, estimated_cost_usd, retry_count, manually_edited_count, has_answer_key, quality_score, reconciliation_json, quality_breakdown_json, published_test_id, error_message, original_pdf_file_name, source_question_pdf_name, source_solution_pdf_name, last_activity_at, lock_owner_id, lock_expires_at, stalled_at, stall_reason, import_source, batch_id, batch_name, batch_order, batch_total, batch_created_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET test_name=excluded.test_name, subject=excluded.subject, chapter=excluded.chapter, status=excluded.status, current_stage=excluded.current_stage, failed_stage=excluded.failed_stage, total_pages=excluded.total_pages, completed_pages=excluded.completed_pages, failed_pages=excluded.failed_pages, total_questions=excluded.total_questions, questions_detected=excluded.questions_detected, questions_saved=excluded.questions_saved, saved_verified=excluded.saved_verified, verified_questions=excluded.verified_questions, review_required_count=excluded.review_required_count, figure_count=excluded.figure_count, estimated_cost_usd=excluded.estimated_cost_usd, retry_count=excluded.retry_count, manually_edited_count=excluded.manually_edited_count, has_answer_key=excluded.has_answer_key, quality_score=excluded.quality_score, reconciliation_json=excluded.reconciliation_json, quality_breakdown_json=excluded.quality_breakdown_json, published_test_id=excluded.published_test_id, error_message=excluded.error_message, last_activity_at=excluded.last_activity_at, lock_owner_id=excluded.lock_owner_id, lock_expires_at=excluded.lock_expires_at, stalled_at=excluded.stalled_at, stall_reason=excluded.stall_reason, import_source=excluded.import_source, batch_id=excluded.batch_id, batch_name=excluded.batch_name, batch_order=excluded.batch_order, batch_total=excluded.batch_total, batch_created_at=excluded.batch_created_at, updated_at=excluded.updated_at;`,
             [
               saved.id,
               saved.testName,
@@ -935,6 +945,11 @@ export async function saveParser2Job(job: Parser2Job, options?: { syncRemote?: b
               saved.stalledAt || '',
               saved.stallReason || '',
               saved.importSource || '',
+              saved.batchId || '',
+              saved.batchName || '',
+              saved.batchOrder || 0,
+              saved.batchTotal || 0,
+              saved.batchCreatedAt || '',
               saved.createdAt,
               saved.updatedAt
             ]

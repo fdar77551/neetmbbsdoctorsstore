@@ -73,8 +73,8 @@ interface ActiveJobHandle {
 }
 
 const activeJobs = new Map<string, ActiveJobHandle>();
-const JOB_LOCK_TTL_MS = 180_000; // 3 minutes lease TTL
-const STALL_WATCHDOG_THRESHOLD_MS = 120_000; // 2 minutes without heartbeat => stalled
+const JOB_LOCK_TTL_MS = 240_000; // 4 minutes lease TTL, continuously extended on heartbeats
+const STALL_WATCHDOG_THRESHOLD_MS = 210_000; // 3.5 minutes without heartbeat => stalled (safely above single 85s Gemini attempt + retry)
 const MAX_PAGE_DEAD_LETTER_ATTEMPTS = 3;
 let lastWatchdogRunAt: string | null = null;
 let totalStallsRecovered = 0;
@@ -422,6 +422,186 @@ export class JobQueueService {
     };
   }
 
+  private isAdvancingQueue = false;
+
+  /**
+   * Public wrapper to count exact pages in an uploaded PDF buffer before queueing.
+   */
+  public async countPdfPages(buffer: Buffer): Promise<number> {
+    return this.getPdfPageCount(buffer);
+  }
+
+  /**
+   * Sequential Batch Queue Dispatcher:
+   * Guarantees at most ONE batch PDF runs at a time to protect API quota & extraction accuracy.
+   * Picks the next queued PDF (ordered by batchOrder ASC, createdAt ASC), prioritizing preferredBatchId.
+   * Never restarts already completed, review_required, published, paused, or failed jobs.
+   */
+  public async advanceSequentialQueue(preferredBatchId?: string): Promise<string | null> {
+    if (this.isAdvancingQueue) return null;
+    if (activeJobs.size > 0) return null;
+
+    this.isAdvancingQueue = true;
+    try {
+      if (activeJobs.size > 0) return null;
+
+      const allJobs = await getParser2Jobs();
+      const waitingBatchJobs = allJobs.filter(
+        j =>
+          Boolean(j.batchId) &&
+          (j.status === 'queued' || j.status === 'uploaded') &&
+          !activeJobs.has(j.id)
+      );
+
+      if (waitingBatchJobs.length === 0) return null;
+
+      const sortByBatchOrder = (a: Parser2Job, b: Parser2Job) => {
+        const orderDiff = (a.batchOrder ?? 999) - (b.batchOrder ?? 999);
+        if (orderDiff !== 0) return orderDiff;
+        return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+      };
+
+      let candidates: Parser2Job[] = [];
+      if (preferredBatchId) {
+        candidates = waitingBatchJobs.filter(j => j.batchId === preferredBatchId).sort(sortByBatchOrder);
+      }
+      if (candidates.length === 0) {
+        candidates = [...waitingBatchJobs].sort((a, b) => {
+          const batchTimeDiff =
+            new Date(a.batchCreatedAt || a.createdAt || 0).getTime() -
+            new Date(b.batchCreatedAt || b.createdAt || 0).getTime();
+          if (batchTimeDiff !== 0) return batchTimeDiff;
+          return sortByBatchOrder(a, b);
+        });
+      }
+
+      const nextJob = candidates[0];
+      if (!nextJob) return null;
+
+      // Re-verify fresh persisted status so we never restart a completed/paused/running job
+      const freshJob = await getParser2JobById(nextJob.id);
+      if (!freshJob || (freshJob.status !== 'queued' && freshJob.status !== 'uploaded')) {
+        return null;
+      }
+
+      console.log(
+        `[JobQueue][Batch] Starting next queued PDF sequentially: ${freshJob.id} ("${freshJob.testName}", #${freshJob.batchOrder || '?'}/${freshJob.batchTotal || '?'}, batch ${freshJob.batchId})`
+      );
+      await addParser2Log(
+        freshJob.id,
+        'ocr',
+        `Batch sequential queue: Starting PDF #${freshJob.batchOrder || 1} of ${freshJob.batchTotal || 1} ("${freshJob.testName}").`,
+        'info'
+      );
+
+      await this.startJob(freshJob.id);
+      return freshJob.id;
+    } catch (err: any) {
+      console.warn('[JobQueue][Batch] Error advancing sequential queue:', err?.message || err);
+      return null;
+    } finally {
+      this.isAdvancingQueue = false;
+    }
+  }
+
+  /**
+   * Kick off (or resume) sequential processing for a specific batch.
+   * Starts only the next queued PDF if no worker is currently active; otherwise remaining PDFs wait in sequence.
+   */
+  public async startBatchQueue(batchId: string): Promise<{
+    startedJobId: string | null;
+    queuedCount: number;
+    alreadyRunning: boolean;
+  }> {
+    const allJobs = await getParser2Jobs();
+    const batchJobs = allJobs.filter(j => j.batchId === batchId);
+    const queuedCount = batchJobs.filter(j => j.status === 'queued' || j.status === 'uploaded').length;
+
+    if (activeJobs.size > 0) {
+      return { startedJobId: null, queuedCount, alreadyRunning: true };
+    }
+
+    const startedJobId = await this.advanceSequentialQueue(batchId);
+    return { startedJobId, queuedCount, alreadyRunning: false };
+  }
+
+  /**
+   * Re-queue ONLY failed/stalled/dead_letter jobs in a batch for sequential retry.
+   * Preserves all previously completed pages/questions on failed jobs and NEVER touches completed/published jobs.
+   */
+  public async retryFailedBatchJobs(batchId: string): Promise<{
+    retriedJobIds: string[];
+    startedJobId: string | null;
+  }> {
+    const allJobs = await getParser2Jobs();
+    const failedBatchJobs = allJobs
+      .filter(
+        j =>
+          j.batchId === batchId &&
+          (j.status === 'failed' || j.status === 'stalled' || j.status === 'dead_letter') &&
+          !activeJobs.has(j.id)
+      )
+      .sort((a, b) => (a.batchOrder ?? 999) - (b.batchOrder ?? 999));
+
+    const retriedJobIds: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const job of failedBatchJobs) {
+      const pages = await getParser2Pages(job.id);
+      const questions = await getParser2Questions(job.id);
+      const retryablePages = pages.filter(
+        p =>
+          p.status === 'failed' ||
+          p.status === 'stalled' ||
+          p.status === 'retry_required' ||
+          p.status === 'retry_waiting' ||
+          p.status === 'dead_letter'
+      );
+
+      if (retryablePages.length > 0) {
+        for (const p of retryablePages) {
+          p.status = 'pending';
+          p.errorMessage = undefined;
+          p.deadLettered = false;
+          p.retryAttempts = 0;
+          await saveParser2Page(p);
+        }
+      } else if (questions.length === 0 && pages.length > 0) {
+        for (const p of pages) {
+          if (!p.isAnswerKeyPage && !p.isCoverPage) {
+            p.status = 'pending';
+            p.errorMessage = undefined;
+            p.deadLettered = false;
+            p.retryAttempts = 0;
+            await saveParser2Page(p);
+          }
+        }
+      }
+
+      job.status = 'queued';
+      job.currentStage = 'Queued for retry — Waiting to process';
+      job.errorMessage = undefined;
+      job.stallReason = undefined;
+      job.failedStage = undefined;
+      job.stalledAt = undefined;
+      job.rateLimitStatus = null;
+      job.lockOwnerId = undefined;
+      job.lockExpiresAt = undefined;
+      job.lastActivityAt = nowIso;
+      await saveParser2Job(job);
+      await addParser2Log(
+        job.id,
+        'ocr',
+        `Batch retry queued: Preserving ${questions.length} saved question(s) and queuing failed/incomplete pages sequentially.`,
+        'info'
+      );
+      retriedJobIds.push(job.id);
+    }
+
+    const startedJobId = retriedJobIds.length > 0 ? await this.advanceSequentialQueue(batchId) : null;
+    return { retriedJobIds, startedJobId };
+  }
+
   /**
    * Boot-time and Periodic Reconciliation / Stall Watchdog Daemon
    * 1. Detects active in-memory workers whose heartbeat exceeded STALL_WATCHDOG_THRESHOLD_MS (or whose rate-limit wait is abnormally long),
@@ -443,6 +623,7 @@ export class JobQueueService {
       const jobs = await getParser2Jobs();
 
       // 1. Stall Watchdog on in-memory active workers
+      let recoveredStalledBatchId: string | undefined = undefined;
       for (const [jobId, handle] of Array.from(activeJobs.entries())) {
         const heartbeatAge = nowMs - handle.lastHeartbeatAt;
         if (heartbeatAge > STALL_WATCHDOG_THRESHOLD_MS) {
@@ -456,6 +637,9 @@ export class JobQueueService {
 
           const stalledJob = await getParser2JobById(jobId);
           if (stalledJob && stalledJob.status !== 'paused') {
+            if (stalledJob.batchId) {
+              recoveredStalledBatchId = stalledJob.batchId;
+            }
             const pages = await getParser2Pages(jobId);
             const activePage = pages.find(p =>
               handle.currentPage
@@ -492,9 +676,22 @@ export class JobQueueService {
       }
 
       // 2. Orphaned active jobs (after process restart or expired lock)
+      let hasWaitingQueuedBatchJob = false;
+      let recoveredInThisCycle = false;
       for (const job of jobs) {
         if (!ACTIVE_PARSER_JOB_STATUSES.has(job.status)) continue;
         if (activeJobs.has(job.id)) continue;
+
+        // Queued batch jobs MUST run strictly sequentially via advanceSequentialQueue, never in parallel
+        if (job.batchId && (job.status === 'queued' || job.status === 'uploaded')) {
+          hasWaitingQueuedBatchJob = true;
+          continue;
+        }
+
+        // Avoid launching overlapping workers when another job is already running or recovered in this cycle
+        if (activeJobs.size > 0 || recoveredInThisCycle) {
+          continue;
+        }
 
         // If job had an absurdly long stale rateLimitStatus (> 5 min in future) from pre-4.0 code, clear it immediately!
         if (job.rateLimitStatus?.nextRetryAt) {
@@ -531,14 +728,23 @@ export class JobQueueService {
           job.rateLimitStatus = null;
           await saveParser2Job(job);
           await addParser2Log(job.id, 'ocr', `Watchdog halted repeated retries: ${job.stallReason}`, 'warn');
+          if (job.batchId) {
+            recoveredStalledBatchId = job.batchId;
+          }
           continue;
         }
 
         console.log(`[JobQueue] Auto-recovering interrupted job ${job.id} ("${job.testName}", status: ${job.status})...`);
         await addParser2Log(job.id, 'ocr', `System auto-recovery: Resuming background pipeline from last saved page checkpoint.`, 'info');
+        recoveredInThisCycle = true;
         this.startJob(job.id).catch(err => {
           console.error(`[JobQueue] Failed to auto-resume job ${job.id}:`, err);
         });
+      }
+
+      // 3. If idle and queued batch jobs are waiting (or a batch PDF just stalled), advance strictly 1 next PDF
+      if (activeJobs.size === 0 && !recoveredInThisCycle && (hasWaitingQueuedBatchJob || recoveredStalledBatchId)) {
+        await this.advanceSequentialQueue(recoveredStalledBatchId);
       }
     } catch (err: any) {
       console.warn('[JobQueue] Error during job reconciliation:', err.message);
@@ -949,6 +1155,18 @@ export class JobQueueService {
       if (cur && cur.lockOwnerId === lockOwnerId) {
         activeJobs.delete(jobId);
       }
+      const completedBatchId = job.batchId;
+      // After current PDF finishes (completed, review_required, failed, or stalled), auto-start next queued batch PDF sequentially.
+      // Skip auto-advance only if the admin explicitly paused this job.
+      setTimeout(async () => {
+        try {
+          const latest = await getParser2JobById(jobId);
+          if (latest?.status === 'paused') return;
+          await this.advanceSequentialQueue(completedBatchId);
+        } catch (advanceErr: any) {
+          console.warn('[JobQueue][Batch] Auto-advance note:', advanceErr?.message || advanceErr);
+        }
+      }, 250);
     });
 
     return true;
@@ -1740,7 +1958,13 @@ export class JobQueueService {
         allowModelFallback: allowFallback,
         maxRetries,
         signal,
-        onRetry,
+        onRetry: (notice: RetryNotice) => {
+          this.touchJobHeartbeat(job, `Retrying Page ${page.pageNumber} / ${totalPages}`, page.pageNumber);
+          onRetry?.(notice);
+        },
+        onHeartbeat: (stageLabel?: string) => {
+          this.touchJobHeartbeat(job, stageLabel || `Extracting Page ${page.pageNumber} / ${totalPages}`, page.pageNumber);
+        },
         label: `Page ${page.pageNumber}`
       };
 
@@ -1852,6 +2076,7 @@ export class JobQueueService {
           // Direct High-Res Two-Column English Split Pass for scanned image pages
           let twoColErr: any = null;
           try {
+            this.touchJobHeartbeat(job, `Two-Column Vision Scan: Page ${page.pageNumber} / ${totalPages}`, page.pageNumber);
             verifiedQuestions = await geminiVerificationService.verifyTwoColumnEnglishPage(
               page.pageNumber,
               pageImageBuffer,
@@ -1862,6 +2087,9 @@ export class JobQueueService {
               geminiCallOpts
             );
           } catch (err: any) {
+            if (signal.aborted) {
+              throw err;
+            }
             twoColErr = err;
             const errCat = classifyApiError(err);
             // CRITICAL: If two-column failed due to 429 rate-limit, quota exhaustion, or permanent error, DO NOT spam a full-page call on top of it!
@@ -1877,8 +2105,9 @@ export class JobQueueService {
             verifiedQuestions = [];
           }
 
-          if (verifiedQuestions.length === 0) {
+          if (verifiedQuestions.length === 0 && !signal.aborted) {
             try {
+              this.touchJobHeartbeat(job, `Full-Page Vision Scan: Page ${page.pageNumber} / ${totalPages}`, page.pageNumber);
               verifiedQuestions = await geminiVerificationService.verifyPageQuestions(
                 page.pageNumber,
                 pageImageBuffer,
@@ -1894,7 +2123,7 @@ export class JobQueueService {
             if (verifiedQuestions.length === 0 && twoColErr) {
               throw twoColErr;
             }
-          } else {
+          } else if (verifiedQuestions.length > 0) {
             page.pageLayout = 'two_column_english';
           }
         } else {
@@ -1989,16 +2218,33 @@ export class JobQueueService {
             !verifiedQuestions.some(vq => vq.pageLayout === 'two_column_bilingual') &&
             hasMissingOrGap;
 
-          if (isTwoColEnglish) {
-            const splitQuestions = await geminiVerificationService.verifyTwoColumnEnglishPage(
-              page.pageNumber,
-              pageImageBuffer,
-              ocrMarkdown || `Page ${page.pageNumber}`,
-              subject,
-              geminiModel,
-              prevPageTailContext || prevPageLastQNum,
-              geminiCallOpts
-            );
+          if (isTwoColEnglish && !signal.aborted) {
+            let splitQuestions: any[] = [];
+            try {
+              this.touchJobHeartbeat(job, `Two-Column Refinement: Page ${page.pageNumber} / ${totalPages}`, page.pageNumber);
+              splitQuestions = await geminiVerificationService.verifyTwoColumnEnglishPage(
+                page.pageNumber,
+                pageImageBuffer,
+                ocrMarkdown || `Page ${page.pageNumber}`,
+                subject,
+                geminiModel,
+                prevPageTailContext || prevPageLastQNum,
+                geminiCallOpts
+              );
+            } catch (splitErr: any) {
+              if (signal.aborted) {
+                throw splitErr;
+              }
+              if (verifiedQuestions.length === 0) {
+                throw splitErr;
+              }
+              await addParser2Log(
+                jobId,
+                'gemini_verification',
+                `Page ${page.pageNumber} secondary two-column refinement skipped (${splitErr?.message || 'transient error'}); preserving ${verifiedQuestions.length} full-page extracted Q(s).`,
+                'warn'
+              );
+            }
             if (verifyMs > 15000 && splitQuestions.length > 0) {
               await addParser2Log(jobId, 'gemini_verification', `Page ${page.pageNumber} full-page Vision took ${verifyMs}ms; merged ${splitQuestions.length} dual-column questions.`, 'info');
             }
@@ -2594,6 +2840,9 @@ export class JobQueueService {
       );
       return {};
     } catch (e: any) {
+      if (signal.aborted) {
+        return {};
+      }
       const errCategory = classifyApiError(e);
       const errMsg = e?.message || 'Page extraction failed';
       const elapsedMs = Date.now() - startTime;

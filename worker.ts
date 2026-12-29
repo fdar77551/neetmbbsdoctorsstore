@@ -16,8 +16,22 @@ export interface ExecutionContext {
   passThroughOnException(): void;
 }
 
+export interface R2ObjectBody {
+  body: ReadableStream | null;
+  httpEtag?: string;
+  size?: number;
+  httpMetadata?: { contentType?: string; cacheControl?: string };
+  writeHttpMetadata?(headers: Headers): void;
+}
+
+export interface R2Bucket {
+  get(key: string): Promise<R2ObjectBody | null>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
 export interface Env {
   DB?: D1Database;
+  R2_BUCKET?: R2Bucket;
   ASSETS?: Fetcher;
   DEFAULT_R2_PUBLIC_DOMAIN?: string;
   GEMINI_API_KEY?: string;
@@ -92,12 +106,21 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-User-Email'
 };
 
-function jsonResponse(data: any, status = 200) {
+const NO_CACHE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+  'Pragma': 'no-cache',
+  'Expires': '0',
+  'Surrogate-Control': 'no-store'
+};
+
+function jsonResponse(data: any, status = 200, extraHeaders?: Record<string, string>) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
-      'Content-Type': 'application/json',
-      ...CORS_HEADERS
+      'Content-Type': 'application/json; charset=utf-8',
+      ...NO_CACHE_HEADERS,
+      ...CORS_HEADERS,
+      ...(extraHeaders || {})
     }
   });
 }
@@ -226,6 +249,447 @@ async function putRtdbJson(path: string, data: any): Promise<boolean> {
   }
 }
 
+async function deleteRtdbJson(path: string): Promise<boolean> {
+  try {
+    const resp = await fetch(`${FIREBASE_RTDB_BASE}/${path}.json`, {
+      method: 'DELETE'
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+function isProductPubliclyVisible(p: any): boolean {
+  if (!p || !p.id) return false;
+  if (p.isDeleted === true) return false;
+  if (p.isActive === false) return false;
+  if (p.isPublished === false) return false;
+  const status = String(p.status || '').toLowerCase().trim();
+  if (status === 'draft' || status === 'inactive' || status === 'deleted' || status === 'archived') return false;
+  const visibility = String(p.visibility || '').toLowerCase().trim();
+  if (visibility === 'draft' || visibility === 'private' || visibility === 'unlisted' || visibility === 'hidden') return false;
+  return true;
+}
+
+function safeParseJsonArray(val: any): any[] {
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseD1ProductRow(r: any): any {
+  if (!r || typeof r !== 'object') return null;
+  let dataObj: any = {};
+  if (typeof r.data === 'string' && r.data.trim()) {
+    try {
+      const parsed = JSON.parse(r.data);
+      if (parsed && typeof parsed === 'object') dataObj = parsed;
+    } catch {}
+  }
+
+  const id = String(dataObj.id || r.id || '').trim();
+  if (!id) return null;
+
+  const merged: any = {
+    ...dataObj,
+    id,
+    title: dataObj.title ?? r.title ?? '',
+    author: dataObj.author ?? r.author ?? 'Verified Specialists',
+    type: dataObj.type ?? r.type ?? 'book',
+    category: dataObj.category ?? r.category ?? 'General',
+    price: Number(dataObj.price ?? r.price ?? 0),
+    originalPrice: Number(dataObj.originalPrice ?? r.originalPrice ?? dataObj.price ?? r.price ?? 0),
+    rating: Number(dataObj.rating ?? r.rating ?? 4.8),
+    reviewsCount: Number(dataObj.reviewsCount ?? r.reviewsCount ?? 0),
+    coverImage: dataObj.coverImage ?? r.coverImage ?? '',
+    sampleImages: Array.isArray(dataObj.sampleImages) ? dataObj.sampleImages : safeParseJsonArray(r.sampleImages),
+    pdfUrl: dataObj.pdfUrl ?? r.pdfUrl ?? undefined,
+    description: dataObj.description ?? r.description ?? '',
+    features: Array.isArray(dataObj.features) ? dataObj.features : safeParseJsonArray(r.features),
+    tags: Array.isArray(dataObj.tags) ? dataObj.tags : safeParseJsonArray(r.tags),
+    pages: dataObj.pages !== undefined ? Number(dataObj.pages) : (r.pages !== undefined && r.pages !== null ? Number(r.pages) : undefined),
+    edition: dataObj.edition ?? r.edition ?? undefined,
+    isbn: dataObj.isbn ?? r.isbn ?? undefined,
+    inStock: dataObj.inStock !== undefined ? Boolean(dataObj.inStock) : (r.inStock !== undefined && r.inStock !== null ? r.inStock !== 0 : true),
+    isBestSeller: dataObj.isBestSeller !== undefined ? Boolean(dataObj.isBestSeller) : Boolean(r.isBestSeller),
+    createdAt: dataObj.createdAt ?? r.createdAt ?? r.updated_at ?? new Date().toISOString(),
+    updatedAt: dataObj.updatedAt ?? r.updated_at ?? r.createdAt ?? undefined
+  };
+  return merged;
+}
+
+function parseD1GenericRow(r: any): any {
+  if (!r || typeof r !== 'object') return null;
+  if (typeof r.data === 'string' && r.data.trim()) {
+    try {
+      const parsed = JSON.parse(r.data);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {}
+  }
+  const clone: any = { ...r };
+  delete clone.data;
+  for (const key of ['items', 'shippingAddress', 'sampleImages', 'features', 'tags']) {
+    if (typeof clone[key] === 'string' && (clone[key].startsWith('[') || clone[key].startsWith('{'))) {
+      try { clone[key] = JSON.parse(clone[key]); } catch {}
+    }
+  }
+  if (clone.active !== undefined && typeof clone.active === 'number') {
+    clone.active = clone.active !== 0;
+  }
+  return clone;
+}
+
+async function getStoreConfigJson(db: D1Database, key: string): Promise<any> {
+  try {
+    const row: any = await db.prepare(`SELECT value FROM store_config WHERE key = ?1`).bind(key).first();
+    if (row?.value) return JSON.parse(row.value);
+  } catch {}
+  return null;
+}
+
+async function setStoreConfigJson(db: D1Database, key: string, value: any): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(`INSERT OR REPLACE INTO store_config (key, value, updated_at) VALUES (?1, ?2, ?3)`)
+    .bind(key, JSON.stringify(value), now)
+    .run();
+}
+
+async function getDeletedProductIdsFromD1(db: D1Database): Promise<Set<string>> {
+  const raw = await getStoreConfigJson(db, 'deleted_product_ids');
+  if (Array.isArray(raw)) {
+    return new Set(raw.map((id: any) => String(id || '').trim()).filter(Boolean));
+  }
+  return new Set<string>();
+}
+
+async function saveDeletedProductIdsToD1(db: D1Database, ids: Set<string>): Promise<void> {
+  await setStoreConfigJson(db, 'deleted_product_ids', Array.from(ids));
+}
+
+function extractR2KeyFromUrl(inputUrl?: string): string | null {
+  if (!inputUrl || typeof inputUrl !== 'string') return null;
+  const trimmed = inputUrl.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return null;
+
+  let key = '';
+  if (trimmed.startsWith('/api/r2/file/')) {
+    key = trimmed.slice('/api/r2/file/'.length);
+  } else if (trimmed.startsWith('api/r2/file/')) {
+    key = trimmed.slice('api/r2/file/'.length);
+  } else if (trimmed.startsWith('/api/pdf/download/')) {
+    key = trimmed.slice('/api/pdf/download/'.length);
+  } else if (trimmed.startsWith('/storage/')) {
+    key = trimmed.slice('/storage/'.length);
+  } else if (trimmed.includes('.r2.dev/')) {
+    key = trimmed.split('.r2.dev/')[1] || '';
+  } else if (trimmed.includes('.r2.cloudflarestorage.com/')) {
+    const afterHost = trimmed.split('.r2.cloudflarestorage.com/')[1] || '';
+    const parts = afterHost.split('/');
+    key = (parts.length > 1 && (parts[0] === 'ncertify' || parts[0] === 'bucket'))
+      ? parts.slice(1).join('/')
+      : afterHost;
+  } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    // External non-R2 URL (e.g. Unsplash, GitHub) — never delete from R2
+    return null;
+  } else {
+    key = trimmed;
+  }
+
+  key = key.split('?')[0].split('#')[0].replace(/^\/+/, '');
+  try { key = decodeURIComponent(key); } catch {}
+  return key || null;
+}
+
+function collectProductR2Keys(product: any): string[] {
+  if (!product || typeof product !== 'object') return [];
+  const urls: string[] = [];
+  if (typeof product.coverImage === 'string') urls.push(product.coverImage);
+  if (typeof product.pdfUrl === 'string') urls.push(product.pdfUrl);
+  if (Array.isArray(product.sampleImages)) {
+    for (const img of product.sampleImages) {
+      if (typeof img === 'string') urls.push(img);
+    }
+  }
+  const keys = new Set<string>();
+  for (const u of urls) {
+    const k = extractR2KeyFromUrl(u);
+    if (k) keys.add(k);
+  }
+  return Array.from(keys);
+}
+
+async function getReferencedR2KeysAcrossD1(
+  db: D1Database,
+  remainingProducts: any[]
+): Promise<Set<string>> {
+  const referenced = new Set<string>();
+
+  for (const p of remainingProducts) {
+    for (const k of collectProductR2Keys(p)) referenced.add(k);
+  }
+
+  // Also protect R2 files still referenced by banners, orders, test categories, and store config
+  try {
+    const bannersRes = await db.prepare(`SELECT * FROM banners`).all();
+    for (const r of bannersRes.results || []) {
+      const b = parseD1GenericRow(r);
+      const k = extractR2KeyFromUrl(b?.imageUrl);
+      if (k) referenced.add(k);
+    }
+  } catch {}
+
+  try {
+    const ordersRes = await db.prepare(`SELECT * FROM orders`).all();
+    for (const r of ordersRes.results || []) {
+      const o = parseD1GenericRow(r);
+      if (Array.isArray(o?.items)) {
+        for (const item of o.items) {
+          const ck = extractR2KeyFromUrl(item?.coverImage);
+          const pk = extractR2KeyFromUrl(item?.pdfUrl);
+          if (ck) referenced.add(ck);
+          if (pk) referenced.add(pk);
+        }
+      }
+    }
+  } catch {}
+
+  try {
+    const catsRes = await db.prepare(`SELECT bannerImageUrl FROM test_categories`).all();
+    for (const r of catsRes.results || []) {
+      const k = extractR2KeyFromUrl(r?.bannerImageUrl);
+      if (k) referenced.add(k);
+    }
+  } catch {}
+
+  try {
+    const cfg = await getStoreConfigJson(db, 'store_settings');
+    if (cfg && typeof cfg === 'object') {
+      for (const val of Object.values(cfg)) {
+        if (typeof val === 'string') {
+          const k = extractR2KeyFromUrl(val);
+          if (k) referenced.add(k);
+        }
+      }
+    }
+  } catch {}
+
+  return referenced;
+}
+
+async function deleteUnreferencedR2Keys(
+  env: Env,
+  db: D1Database,
+  candidateKeys: string[],
+  remainingProducts: any[]
+): Promise<{ deletedR2Keys: string[]; skippedSharedR2Keys: string[]; r2CleanupError?: string }> {
+  const uniqueCandidates = Array.from(new Set(candidateKeys.filter(Boolean)));
+  if (uniqueCandidates.length === 0) {
+    return { deletedR2Keys: [], skippedSharedR2Keys: [] };
+  }
+
+  const referenced = await getReferencedR2KeysAcrossD1(db, remainingProducts);
+  const toDelete: string[] = [];
+  const skippedSharedR2Keys: string[] = [];
+
+  for (const key of uniqueCandidates) {
+    if (referenced.has(key)) {
+      skippedSharedR2Keys.push(key);
+    } else {
+      toDelete.push(key);
+    }
+  }
+
+  if (toDelete.length === 0) {
+    return { deletedR2Keys: [], skippedSharedR2Keys };
+  }
+
+  if (!env.R2_BUCKET) {
+    return {
+      deletedR2Keys: [],
+      skippedSharedR2Keys,
+      r2CleanupError: 'R2_BUCKET binding is not configured in Cloudflare Worker environment'
+    };
+  }
+
+  const deletedR2Keys: string[] = [];
+  const errors: string[] = [];
+  for (const key of toDelete) {
+    try {
+      await env.R2_BUCKET.delete(key);
+      deletedR2Keys.push(key);
+    } catch (err: any) {
+      errors.push(`${key}: ${err?.message || 'delete failed'}`);
+    }
+  }
+
+  return {
+    deletedR2Keys,
+    skippedSharedR2Keys,
+    ...(errors.length > 0 ? { r2CleanupError: errors.join('; ') } : {})
+  };
+}
+
+async function purgeWorkerProductCache(requestUrl: URL): Promise<void> {
+  try {
+    const cache = (caches as any)?.default;
+    if (!cache) return;
+    const origin = requestUrl.origin;
+    const urls = [
+      `${origin}/api/db/products`,
+      `${origin}/api/db/products?scope=public`,
+      `${origin}/api/d1/products`,
+      `${origin}/api/d1/products?scope=public`
+    ];
+    await Promise.allSettled(urls.map(u => cache.delete(new Request(u))));
+  } catch {}
+}
+
+async function upsertProductInD1(db: D1Database, product: any, now: string): Promise<void> {
+  const cols = await getTableCols(db, 'products');
+  const fullJson = JSON.stringify({ ...product, updatedAt: product.updatedAt || now });
+  const safeCover = typeof product.coverImage === 'string' && !product.coverImage.startsWith('data:') ? product.coverImage : '';
+  const safePdf = typeof product.pdfUrl === 'string' && !product.pdfUrl.startsWith('data:') ? product.pdfUrl : '';
+
+  if (cols.has('author') && cols.has('type') && cols.has('category')) {
+    if (cols.has('data') && cols.has('updated_at')) {
+      await db
+        .prepare(
+          `INSERT INTO products (id, title, author, type, category, price, originalPrice, rating, reviewsCount, coverImage, sampleImages, pdfUrl, description, features, tags, pages, edition, isbn, inStock, isBestSeller, createdAt, data, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+           ON CONFLICT(id) DO UPDATE SET
+             title=?2, author=?3, type=?4, category=?5, price=?6, originalPrice=?7, rating=?8, reviewsCount=?9,
+             coverImage=?10, sampleImages=?11, pdfUrl=?12, description=?13, features=?14, tags=?15,
+             pages=?16, edition=?17, isbn=?18, inStock=?19, isBestSeller=?20, createdAt=?21, data=?22, updated_at=?23`
+        )
+        .bind(
+          product.id,
+          product.title || '',
+          product.author || 'Verified Specialists',
+          product.type || 'book',
+          product.category || 'General',
+          Number(product.price || 0),
+          Number(product.originalPrice || product.price || 0),
+          Number(product.rating || 4.8),
+          Number(product.reviewsCount || 0),
+          safeCover,
+          JSON.stringify(product.sampleImages || []),
+          safePdf,
+          product.description || '',
+          JSON.stringify(product.features || []),
+          JSON.stringify(product.tags || []),
+          Number(product.pages || 0),
+          product.edition || '',
+          product.isbn || '',
+          product.inStock !== false ? 1 : 0,
+          product.isBestSeller ? 1 : 0,
+          product.createdAt || now,
+          fullJson,
+          now
+        )
+        .run();
+      return;
+    }
+
+    await db
+      .prepare(
+        `INSERT INTO products (id, title, author, type, category, price, originalPrice, rating, reviewsCount, coverImage, sampleImages, pdfUrl, description, features, tags, pages, edition, isbn, inStock, isBestSeller, createdAt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+         ON CONFLICT(id) DO UPDATE SET
+           title=?2, author=?3, type=?4, category=?5, price=?6, originalPrice=?7, rating=?8, reviewsCount=?9,
+           coverImage=?10, sampleImages=?11, pdfUrl=?12, description=?13, features=?14, tags=?15,
+           pages=?16, edition=?17, isbn=?18, inStock=?19, isBestSeller=?20, createdAt=?21`
+      )
+      .bind(
+        product.id,
+        product.title || '',
+        product.author || 'Verified Specialists',
+        product.type || 'book',
+        product.category || 'General',
+        Number(product.price || 0),
+        Number(product.originalPrice || product.price || 0),
+        Number(product.rating || 4.8),
+        Number(product.reviewsCount || 0),
+        safeCover,
+        JSON.stringify(product.sampleImages || []),
+        safePdf,
+        product.description || '',
+        JSON.stringify(product.features || []),
+        JSON.stringify(product.tags || []),
+        Number(product.pages || 0),
+        product.edition || '',
+        product.isbn || '',
+        product.inStock !== false ? 1 : 0,
+        product.isBestSeller ? 1 : 0,
+        product.createdAt || now
+      )
+      .run();
+    return;
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO products (id, title, data, updated_at) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(id) DO UPDATE SET title=?2, data=?3, updated_at=?4`
+    )
+    .bind(product.id, product.title || '', fullJson, now)
+    .run();
+}
+
+async function getAllProductsFromD1(db: D1Database, allowOneTimeBootstrap = true): Promise<any[]> {
+  const { results } = await db.prepare(`SELECT * FROM products`).all();
+  let products = (results || []).map(parseD1ProductRow).filter(Boolean);
+
+  if (products.length > 0) {
+    // Ensure one-time initialization flag is set once D1 has authoritative rows
+    const initialized = await getStoreConfigJson(db, 'products_d1_initialized');
+    if (initialized !== true) {
+      await setStoreConfigJson(db, 'products_d1_initialized', true).catch(() => {});
+    }
+  } else if (allowOneTimeBootstrap) {
+    const initialized = await getStoreConfigJson(db, 'products_d1_initialized');
+    if (initialized !== true) {
+      // ONE-TIME migration from legacy RTDB only before D1 has ever been initialized.
+      // Once initialized (or after any product write/delete), D1 returning 0 rows means 0 products.
+      const rtdb = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/products.json`);
+      const deletedIds = await getDeletedProductIdsFromD1(db);
+      if (rtdb && (Array.isArray(rtdb) || typeof rtdb === 'object')) {
+        const list = (Array.isArray(rtdb) ? rtdb : Object.values(rtdb)).filter(
+          (p: any) => p && p.id && !deletedIds.has(String(p.id).trim())
+        );
+        const now = new Date().toISOString();
+        for (const p of list) {
+          await upsertProductInD1(db, p, now).catch(() => {});
+        }
+        const recheck = await db.prepare(`SELECT * FROM products`).all();
+        products = (recheck.results || []).map(parseD1ProductRow).filter(Boolean);
+      }
+      await setStoreConfigJson(db, 'products_d1_initialized', true).catch(() => {});
+    }
+  }
+
+  // Sort newest first deterministically
+  products.sort((a: any, b: any) => {
+    const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (tB !== tA) return tB - tA;
+    const nA = parseInt(String(a.id || '').replace(/\D/g, ''), 10) || 0;
+    const nB = parseInt(String(b.id || '').replace(/\D/g, ''), 10) || 0;
+    if (nB !== nA) return nB - nA;
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+
+  return products;
+}
+
 let d1Initialized = false;
 
 async function getTableCols(db: D1Database, table: string): Promise<Set<string>> {
@@ -254,7 +718,9 @@ async function ensureD1Tables(db: D1Database) {
       `CREATE TABLE IF NOT EXISTS coupons (code TEXT PRIMARY KEY, data TEXT, updated_at TEXT)`,
       `CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, product_id TEXT, data TEXT, updated_at TEXT)`,
       `CREATE TABLE IF NOT EXISTS banners (id TEXT PRIMARY KEY, data TEXT, updated_at TEXT)`,
-      `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT, data TEXT, updated_at TEXT)`
+      `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT, data TEXT, updated_at TEXT)`,
+      `CREATE TABLE IF NOT EXISTS support_messages (id TEXT PRIMARY KEY, status TEXT, data TEXT, created_at TEXT, updated_at TEXT)`,
+      `CREATE TABLE IF NOT EXISTS free_trial_attempts (id TEXT PRIMARY KEY, test_id TEXT, user_id TEXT, user_email TEXT, status TEXT, score INTEGER, data TEXT, started_at TEXT, submitted_at TEXT)`
     ];
     for (const sql of ddls) {
       await db.prepare(sql).run().catch(() => {});
@@ -307,6 +773,47 @@ async function ensureD1Tables(db: D1Database) {
     }
     if (p2Cols.size > 0 && !p2Cols.has('import_source')) {
       await db.prepare(`ALTER TABLE parser2_jobs ADD COLUMN import_source TEXT`).run().catch(() => {});
+    }
+
+    // Non-destructive column checks for storefront tables created with legacy column-based schemas
+    const prodCols = await getTableCols(db, 'products');
+    if (prodCols.size > 0 && !prodCols.has('data')) {
+      await db.prepare(`ALTER TABLE products ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (prodCols.size > 0 && !prodCols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE products ADD COLUMN updated_at TEXT`).run().catch(() => {});
+    }
+
+    const orderCols = await getTableCols(db, 'orders');
+    if (orderCols.size > 0 && !orderCols.has('data')) {
+      await db.prepare(`ALTER TABLE orders ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (orderCols.size > 0 && !orderCols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE orders ADD COLUMN updated_at TEXT`).run().catch(() => {});
+    }
+
+    const bannerCols = await getTableCols(db, 'banners');
+    if (bannerCols.size > 0 && !bannerCols.has('data')) {
+      await db.prepare(`ALTER TABLE banners ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (bannerCols.size > 0 && !bannerCols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE banners ADD COLUMN updated_at TEXT`).run().catch(() => {});
+    }
+
+    const couponCols = await getTableCols(db, 'coupons');
+    if (couponCols.size > 0 && !couponCols.has('data')) {
+      await db.prepare(`ALTER TABLE coupons ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (couponCols.size > 0 && !couponCols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE coupons ADD COLUMN updated_at TEXT`).run().catch(() => {});
+    }
+
+    const reviewCols = await getTableCols(db, 'reviews');
+    if (reviewCols.size > 0 && !reviewCols.has('data')) {
+      await db.prepare(`ALTER TABLE reviews ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (reviewCols.size > 0 && !reviewCols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE reviews ADD COLUMN updated_at TEXT`).run().catch(() => {});
     }
 
     d1Initialized = true;
@@ -371,6 +878,11 @@ function mapJobRow(r: any): any {
     originalPdfFileName: r.original_pdf_file_name || parsedData.originalPdfFileName || parsedData.sourceQuestionPdfName,
     sourceQuestionPdfName: r.source_question_pdf_name || parsedData.sourceQuestionPdfName,
     sourceSolutionPdfName: r.source_solution_pdf_name || parsedData.sourceSolutionPdfName,
+    batchId: r.batch_id || parsedData.batchId || undefined,
+    batchName: r.batch_name || parsedData.batchName || undefined,
+    batchOrder: r.batch_order != null ? Number(r.batch_order) : parsedData.batchOrder,
+    batchTotal: r.batch_total != null ? Number(r.batch_total) : parsedData.batchTotal,
+    batchCreatedAt: r.batch_created_at || parsedData.batchCreatedAt || undefined,
     lastActivityAt: r.last_activity_at || parsedData.lastActivityAt || r.updated_at,
     createdAt: r.created_at || parsedData.createdAt || new Date().toISOString(),
     updatedAt: r.updated_at || parsedData.updatedAt || new Date().toISOString()
@@ -571,34 +1083,128 @@ async function hydrateMockTestsIfEmpty(db: D1Database): Promise<void> {
 
 async function getAllTestsFromD1(db: D1Database): Promise<any[]> {
   await hydrateMockTestsIfEmpty(db);
-  const { results } = await db.prepare(`SELECT * FROM mock_tests ORDER BY updated_at DESC`).all();
-  return (results || [])
+  const { results } = await db.prepare(`SELECT * FROM mock_tests`).all();
+  const tests = (results || [])
     .map((r: any) => {
       if (r.data) {
         try {
-          return JSON.parse(r.data);
+          const parsed = JSON.parse(r.data);
+          if (parsed && parsed.id) return parsed;
         } catch {}
       }
       return {
         id: r.id,
-        testNumber: r.testNumber,
-        title: r.title,
-        subject: r.subject,
+        testNumber: r.testNumber || '',
+        title: r.title || 'Untitled Test',
+        subject: r.subject || 'Combined',
+        subjects: r.subjects ? safeParseJsonArray(r.subjects) : [r.subject || 'Combined'],
         totalQuestions: Number(r.totalQuestions || 0),
         durationMinutes: Number(r.durationMinutes || 60),
+        maxMarks: Number(r.maxMarks || (Number(r.totalQuestions || 0) * 4) || 720),
+        correctMarks: Number(r.correctMarks || 4),
+        negativeMarks: Number(r.negativeMarks || 1),
         price: Number(r.price || 0),
         isFree: Boolean(r.isFree),
-        createdAt: r.createdAt
+        status: r.status || 'published',
+        visibility: r.visibility || 'public',
+        description: r.description || '',
+        difficulty: r.difficulty || 'Moderate',
+        allowMultipleAttempts: r.allowMultipleAttempts !== 0,
+        showLeaderboard: r.showLeaderboard !== 0,
+        createdAt: r.createdAt || r.updated_at || new Date().toISOString(),
+        updatedAt: r.updated_at || r.createdAt || new Date().toISOString()
       };
     })
     .filter((t: any) => t && t.id);
+
+  tests.sort((a: any, b: any) => {
+    const tA = a.updatedAt ? new Date(a.updatedAt).getTime() : (a.createdAt ? new Date(a.createdAt).getTime() : 0);
+    const tB = b.updatedAt ? new Date(b.updatedAt).getTime() : (b.createdAt ? new Date(b.createdAt).getTime() : 0);
+    return tB - tA;
+  });
+  return tests;
+}
+
+const DEFAULT_FREE_TRIAL_WORKER_CONFIG = {
+  enabled: false,
+  selectedTestId: null as string | null,
+  promoTitle: 'FREE NEET TRIAL TEST',
+  promoDescription: 'Experience our real NTA-style NEET CBT examination platform with full timer, question palette, mark for review, and instant score analysis.',
+  badgeLabel: 'FREE ACCESS',
+  ctaText: 'START FREE TEST',
+  bannerImageUrl: '',
+  durationOverrideMinutes: null as number | null,
+  frequency: 'once_per_session',
+  attemptPolicy: 'unlimited',
+  autoDisabled: false,
+  warning: null as string | null
+};
+
+async function getFreeTrialStateFromD1(db: D1Database) {
+  let stored = await getStoreConfigJson(db, 'free_trial_config');
+  if (!stored || typeof stored !== 'object') {
+    const rtdbCfg = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/config/free_trial_config.json`);
+    if (rtdbCfg && typeof rtdbCfg === 'object') stored = rtdbCfg;
+  }
+  const config: any = { ...DEFAULT_FREE_TRIAL_WORKER_CONFIG, ...(stored || {}) };
+  let warning: string | null = config.warning || null;
+  let selectedTest: any = null;
+  let available = false;
+
+  if (config.selectedTestId) {
+    const tests = await getAllTestsFromD1(db);
+    selectedTest = tests.find((t: any) => t.id === config.selectedTestId) || null;
+    if (!selectedTest) {
+      warning = `Selected free trial test ("${config.selectedTestId}") was deleted or not found. Popup automatically disabled.`;
+      if (config.enabled) {
+        config.enabled = false;
+        config.autoDisabled = true;
+        config.warning = warning;
+        await setStoreConfigJson(db, 'free_trial_config', config).catch(() => {});
+        await putRtdbJson('config/free_trial_config', config).catch(() => {});
+      }
+    } else if (selectedTest.status === 'draft' || selectedTest.visibility === 'draft' || selectedTest.visibility === 'unlisted') {
+      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
+      if (config.enabled) {
+        config.enabled = false;
+        config.autoDisabled = true;
+        config.warning = warning;
+        await setStoreConfigJson(db, 'free_trial_config', config).catch(() => {});
+        await putRtdbJson('config/free_trial_config', config).catch(() => {});
+      }
+    } else {
+      const qs = await getQuestionsForTestFromD1(db, selectedTest.id);
+      const qCount = qs.length || Number(selectedTest.totalQuestions || 0);
+      if (qs.length === 0) {
+        warning = `Selected free trial test ("${selectedTest.title}") currently has 0 saved questions. Upload or attach questions before enabling.`;
+      } else {
+        selectedTest = { ...selectedTest, totalQuestions: qCount, questionsCount: qs.length };
+        warning = null;
+        if (config.enabled) {
+          available = true;
+          if (config.autoDisabled) {
+            config.autoDisabled = false;
+            config.warning = null;
+          }
+        }
+      }
+    }
+  } else if (config.enabled) {
+    warning = 'No test is selected for the Free Trial Popup. Popup automatically disabled.';
+    config.enabled = false;
+    config.autoDisabled = true;
+    config.warning = warning;
+  }
+
+  return { config: { ...config, warning }, test: selectedTest, available, warning };
 }
 
 async function getQuestionsForTestFromD1(db: D1Database, testId: string): Promise<any[]> {
-  const row: any = await db.prepare(`SELECT questions FROM mock_questions WHERE test_id = ?`).bind(testId).first();
-  if (row?.questions) {
+  const row: any = await db.prepare(`SELECT * FROM mock_questions WHERE test_id = ?`).bind(testId).first();
+  const rawQuestions = row?.questions || row?.questions_json;
+  if (rawQuestions) {
     try {
-      const parsed = JSON.parse(row.questions);
+      const parsed = JSON.parse(rawQuestions);
       if (Array.isArray(parsed) && parsed.length > 0) return parsed;
     } catch {}
   }
@@ -709,8 +1315,10 @@ export default {
         status: 'ok',
         platform: 'cloudflare_workers',
         hasD1: Boolean(env.DB),
+        hasR2Bucket: Boolean(env.R2_BUCKET),
         database_name: 'neetmbbsdoctorsstore',
         database_id: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
+        r2_bucket: 'ncertify',
         razorpayConfigured: Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET),
         timestamp: new Date().toISOString()
       });
@@ -721,7 +1329,8 @@ export default {
         razorpayKeyId: env.RAZORPAY_KEY_ID || 'rzp_live_TS3u0sJ2yf9X6A',
         r2PublicDevUrl: R2_FALLBACK_BASE,
         platform: 'cloudflare_workers',
-        hasD1: Boolean(env.DB)
+        hasD1: Boolean(env.DB),
+        hasR2Bucket: Boolean(env.R2_BUCKET)
       });
     }
 
@@ -732,6 +1341,27 @@ export default {
         : pathname.replace('/storage/', '').replace(/^\/+/, '');
       if (!key) return new Response('Key required', { status: 400 });
 
+      // Prefer native R2_BUCKET binding when available
+      if (env.R2_BUCKET) {
+        try {
+          const obj = await env.R2_BUCKET.get(key);
+          if (obj && obj.body) {
+            const respHeaders = new Headers();
+            if (typeof obj.writeHttpMetadata === 'function') {
+              obj.writeHttpMetadata(respHeaders);
+            } else if (obj.httpMetadata?.contentType) {
+              respHeaders.set('Content-Type', obj.httpMetadata.contentType);
+            }
+            if (obj.httpEtag) respHeaders.set('ETag', obj.httpEtag);
+            respHeaders.set('Access-Control-Allow-Origin', '*');
+            respHeaders.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+            return new Response(obj.body, { status: 200, headers: respHeaders });
+          }
+        } catch (err) {
+          console.warn('R2 binding stream error, trying public fallback:', err);
+        }
+      }
+
       try {
         const upstream = await fetch(`${R2_FALLBACK_BASE}/${key}`, {
           headers: { 'User-Agent': 'Cloudflare-Worker-R2-Proxy' }
@@ -739,7 +1369,7 @@ export default {
         if (upstream.ok) {
           const respHeaders = new Headers(upstream.headers);
           respHeaders.set('Access-Control-Allow-Origin', '*');
-          respHeaders.set('Cache-Control', 'public, max-age=86400');
+          respHeaders.set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
           return new Response(upstream.body, { status: upstream.status, headers: respHeaders });
         }
       } catch (err) {
@@ -748,7 +1378,7 @@ export default {
       return new Response('Asset not found', { status: 404 });
     }
 
-    // All remaining /api/* routes require JSON responses (never HTML fallbacks!)
+    // All remaining /api/* routes require JSON responses (never HTML fallbacks or uncaught 1101!)
     if (pathname.startsWith('/api/')) {
       if (!env.DB) {
         return jsonResponse({
@@ -757,6 +1387,7 @@ export default {
         }, 503);
       }
 
+      try {
       const db = env.DB;
       await ensureD1Tables(db);
 
@@ -1275,7 +1906,15 @@ export default {
           const auth = isAdminAuthorized(request);
           if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
           const body: any = await request.json();
-          const list = Array.isArray(body) ? body : Array.isArray(body?.tests) ? body.tests : body?.test ? [body.test] : [];
+          const list = Array.isArray(body)
+            ? body
+            : Array.isArray(body?.tests)
+              ? body.tests
+              : body?.test && typeof body.test === 'object'
+                ? [body.test]
+                : body && typeof body === 'object' && body.id
+                  ? [body]
+                  : [];
           const now = new Date().toISOString();
           for (const t of list) {
             if (!t?.id) continue;
@@ -1297,8 +1936,107 @@ export default {
           if (!id) return jsonResponse({ success: false, error: 'id required' }, 400);
           await db.prepare(`DELETE FROM mock_tests WHERE id = ?`).bind(id).run();
           await db.prepare(`DELETE FROM mock_questions WHERE test_id = ?`).bind(id).run();
-          return jsonResponse({ success: true, deletedId: id });
+          await deleteRtdbJson(`mock_tests/${encodeURIComponent(id)}`);
+          await deleteRtdbJson(`mock_questions/${encodeURIComponent(id)}`);
+          // Safety: if this was the selected free trial test, auto-disable popup
+          const ft = await getStoreConfigJson(db, 'free_trial_config');
+          if (ft && ft.selectedTestId === id) {
+            const disabled = {
+              ...ft,
+              enabled: false,
+              autoDisabled: true,
+              warning: `Previously selected free trial test ("${id}") was deleted. Popup automatically disabled.`,
+              updatedAt: new Date().toISOString()
+            };
+            await setStoreConfigJson(db, 'free_trial_config', disabled).catch(() => {});
+            await putRtdbJson('config/free_trial_config', disabled).catch(() => {});
+          }
+          const remaining = await getAllTestsFromD1(db);
+          return jsonResponse({ success: true, deletedId: id, remainingCount: remaining.length });
         }
+      }
+
+      const mockTestByIdMatch = pathname.match(/^\/api\/(?:db\/mock-tests|d1\/tests)\/([^/]+)$/);
+      if (mockTestByIdMatch && !pathname.endsWith('/categories')) {
+        const testId = decodeURIComponent(mockTestByIdMatch[1]);
+        if (request.method === 'GET') {
+          const tests = await getAllTestsFromD1(db);
+          const test = tests.find((t: any) => t.id === testId);
+          if (!test) return jsonResponse({ success: false, error: 'Mock test not found' }, 404);
+          return jsonResponse({ success: true, test });
+        }
+        if (request.method === 'PUT') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const patch: any = await request.json().catch(() => ({}));
+          const tests = await getAllTestsFromD1(db);
+          const existing = tests.find((t: any) => t.id === testId);
+          if (!existing) return jsonResponse({ success: false, error: 'Mock test not found' }, 404);
+          const { questions: _, ...cleanPatch } = patch || {};
+          const updated = { ...existing, ...cleanPatch, id: testId, updatedAt: new Date().toISOString() };
+          await db
+            .prepare(
+              `INSERT INTO mock_tests (id, title, data, updated_at) VALUES (?1, ?2, ?3, ?4)
+               ON CONFLICT(id) DO UPDATE SET title=?2, data=?3, updated_at=?4`
+            )
+            .bind(testId, updated.title || 'Untitled', JSON.stringify(updated), updated.updatedAt)
+            .run();
+          await putRtdbJson(`mock_tests/${encodeURIComponent(testId)}`, updated);
+          // Re-check free trial safety if test was unpublished
+          if (updated.status === 'draft' || updated.visibility === 'draft' || updated.visibility === 'unlisted') {
+            await getFreeTrialStateFromD1(db);
+          }
+          return jsonResponse({ success: true, test: updated });
+        }
+        if (request.method === 'DELETE') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          await db.prepare(`DELETE FROM mock_tests WHERE id = ?`).bind(testId).run();
+          await db.prepare(`DELETE FROM mock_questions WHERE test_id = ?`).bind(testId).run();
+          await deleteRtdbJson(`mock_tests/${encodeURIComponent(testId)}`);
+          await deleteRtdbJson(`mock_questions/${encodeURIComponent(testId)}`);
+          const ft = await getStoreConfigJson(db, 'free_trial_config');
+          if (ft && ft.selectedTestId === testId) {
+            const disabled = {
+              ...ft,
+              enabled: false,
+              autoDisabled: true,
+              warning: `Previously selected free trial test ("${testId}") was deleted. Popup automatically disabled.`,
+              updatedAt: new Date().toISOString()
+            };
+            await setStoreConfigJson(db, 'free_trial_config', disabled).catch(() => {});
+            await putRtdbJson('config/free_trial_config', disabled).catch(() => {});
+          }
+          const checkRow = await db.prepare(`SELECT id FROM mock_tests WHERE id = ?`).bind(testId).first();
+          return jsonResponse({ success: !checkRow, deletedId: testId, verifiedDeleted: !checkRow });
+        }
+      }
+
+      const singleQuestionEditMatch = pathname.match(/^\/api\/(?:db\/mock-questions|d1\/questions)\/([^/]+)\/(\d+)$/);
+      if (singleQuestionEditMatch && request.method === 'PUT') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const testId = decodeURIComponent(singleQuestionEditMatch[1]);
+        const qNum = Number(singleQuestionEditMatch[2]);
+        const patch: any = await request.json().catch(() => null);
+        if (!patch || typeof patch !== 'object') {
+          return jsonResponse({ success: false, error: 'Invalid question payload' }, 400);
+        }
+        const questions = await getQuestionsForTestFromD1(db, testId);
+        const idx = questions.findIndex((q: any) => Number(q?.questionNumber) === qNum);
+        if (idx < 0) return jsonResponse({ success: false, error: `Question ${qNum} not found in test ${testId}` }, 404);
+        const updatedQ = { ...questions[idx], ...patch, questionNumber: qNum };
+        questions[idx] = updatedQ;
+        const now = new Date().toISOString();
+        await db
+          .prepare(
+            `INSERT INTO mock_questions (test_id, questions, count, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(test_id) DO UPDATE SET questions=?2, count=?3, updated_at=?4`
+          )
+          .bind(testId, JSON.stringify(questions), questions.length, now)
+          .run();
+        await putRtdbJson(`mock_questions/${encodeURIComponent(testId)}`, questions);
+        return jsonResponse({ success: true, testId, questionNumber: qNum, question: updatedQ, count: questions.length });
       }
 
       const testCatAssignMatch = pathname.match(/^\/api\/db\/mock-tests\/([^/]+)\/categories$/);
@@ -1385,11 +2123,15 @@ export default {
         }
       }
 
-      if (pathname === '/api/test-categories' || pathname.startsWith('/api/test-categories/')) {
+      if (
+        pathname === '/api/test-categories' ||
+        pathname.startsWith('/api/test-categories/') ||
+        pathname === '/api/db/test-categories'
+      ) {
         const categories = await getCategoriesFromD1(db);
         const tests = await getAllTestsFromD1(db);
 
-        if (pathname === '/api/test-categories' && request.method === 'GET') {
+        if ((pathname === '/api/test-categories' || pathname === '/api/db/test-categories') && request.method === 'GET') {
           const enriched = categories.map((c: any) => ({
             ...c,
             testCount: tests.filter((t: any) => {
@@ -1536,79 +2278,877 @@ export default {
       }
 
       if (pathname === '/api/db/d1-status' && request.method === 'GET') {
-        const [jobsCnt, testsCnt]: any[] = await Promise.all([
+        const [jobsCnt, testsCnt, prods]: any[] = await Promise.all([
           db.prepare(`SELECT COUNT(*) AS cnt FROM parser2_jobs`).first(),
-          db.prepare(`SELECT COUNT(*) AS cnt FROM mock_tests`).first()
+          db.prepare(`SELECT COUNT(*) AS cnt FROM mock_tests`).first(),
+          getAllProductsFromD1(db, false)
         ]);
+        const publicProducts = prods.filter(isProductPubliclyVisible).length;
         return jsonResponse({
           success: true,
           databaseName: 'neetmbbsdoctorsstore',
           databaseId: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
           isD1Configured: true,
           d1Connected: true,
+          hasR2Bucket: Boolean(env.R2_BUCKET),
+          r2Bucket: 'ncertify',
           totalParserJobs: Number(jobsCnt?.cnt || 0),
-          totalMockTests: Number(testsCnt?.cnt || 0)
+          totalMockTests: Number(testsCnt?.cnt || 0),
+          totalProducts: prods.length,
+          publicProducts
         });
       }
 
-      // Generic storefront JSON endpoints backed by D1 / RTDB
+      // -------------------------------------------------------------
+      // AUTHORITATIVE D1 PRODUCT ENDPOINTS (GET / POST / PUT / DELETE)
+      // Single source of truth: production Cloudflare D1 + safe R2 cleanup
+      // -------------------------------------------------------------
+      const productByIdMatch = pathname.match(/^\/api\/(?:d1|db)\/products\/([^/]+)$/);
+      if (productByIdMatch) {
+        const productId = decodeURIComponent(productByIdMatch[1]).trim();
+        if (!productId) {
+          return jsonResponse({ success: false, error: 'Product ID is required' }, 400);
+        }
+
+        if (request.method === 'GET') {
+          const allProducts = await getAllProductsFromD1(db, true);
+          const found = allProducts.find((p: any) => p.id === productId);
+          if (!found) {
+            return jsonResponse({ success: false, error: 'Product not found' }, 404);
+          }
+          return jsonResponse({ success: true, product: found, source: 'cloudflare_d1' });
+        }
+
+        if (request.method === 'PUT') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const patch: any = await request.json().catch(() => null);
+          if (!patch || typeof patch !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid product update payload' }, 400);
+          }
+
+          const allBefore = await getAllProductsFromD1(db, false);
+          const existing = allBefore.find((p: any) => p.id === productId);
+          if (!existing) {
+            return jsonResponse({ success: false, error: `Product "${productId}" not found in production D1` }, 404);
+          }
+
+          const now = new Date().toISOString();
+          const updatedProduct = {
+            ...existing,
+            ...patch,
+            id: productId,
+            updatedAt: now
+          };
+
+          await upsertProductInD1(db, updatedProduct, now);
+          await setStoreConfigJson(db, 'products_d1_initialized', true);
+
+          // Verify write persisted in D1
+          const verifyRow: any = await db.prepare(`SELECT * FROM products WHERE id = ?1`).bind(productId).first();
+          if (!verifyRow) {
+            return jsonResponse({ success: false, error: 'Database verification failed after product update' }, 500);
+          }
+
+          const allAfter = await getAllProductsFromD1(db, false);
+          const oldKeys = collectProductR2Keys(existing);
+          const newKeysSet = new Set(collectProductR2Keys(updatedProduct));
+          const replacedKeys = oldKeys.filter(k => !newKeysSet.has(k));
+          const r2Cleanup = await deleteUnreferencedR2Keys(env, db, replacedKeys, allAfter);
+
+          await Promise.allSettled([
+            putRtdbJson(`products/${encodeURIComponent(productId)}`, updatedProduct),
+            purgeWorkerProductCache(url)
+          ]);
+
+          const publicCount = allAfter.filter(isProductPubliclyVisible).length;
+          return jsonResponse({
+            success: true,
+            verified: true,
+            product: parseD1ProductRow(verifyRow) || updatedProduct,
+            products: allAfter,
+            count: allAfter.length,
+            totalCount: allAfter.length,
+            publicCount,
+            ...r2Cleanup
+          });
+        }
+
+        if (request.method === 'DELETE') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+
+          const existingRow: any = await db.prepare(`SELECT * FROM products WHERE id = ?1`).bind(productId).first();
+          const existingProduct = existingRow ? parseD1ProductRow(existingRow) : null;
+          const candidateR2Keys = existingProduct ? collectProductR2Keys(existingProduct) : [];
+
+          // Permanently delete record from production D1
+          await db.prepare(`DELETE FROM products WHERE id = ?1`).bind(productId).run();
+
+          // Verify deletion succeeded in D1
+          const stillExists: any = await db.prepare(`SELECT id FROM products WHERE id = ?1`).bind(productId).first();
+          if (stillExists) {
+            return jsonResponse({
+              success: false,
+              verifiedDeleted: false,
+              error: `Failed to delete product "${productId}": record still exists in D1 database.`
+            }, 500);
+          }
+
+          // Record persistent tombstone & mark D1 initialized so RTDB can never resurrect it
+          const deletedIds = await getDeletedProductIdsFromD1(db);
+          deletedIds.add(productId);
+          await Promise.all([
+            saveDeletedProductIdsToD1(db, deletedIds),
+            setStoreConfigJson(db, 'products_d1_initialized', true)
+          ]);
+
+          const remainingProducts = await getAllProductsFromD1(db, false);
+          const r2Cleanup = await deleteUnreferencedR2Keys(env, db, candidateR2Keys, remainingProducts);
+
+          // Mirror deletion to Firebase RTDB so other live tabs/devices update immediately
+          await Promise.allSettled([
+            deleteRtdbJson(`products/${encodeURIComponent(productId)}`),
+            purgeWorkerProductCache(url)
+          ]);
+
+          const publicCount = remainingProducts.filter(isProductPubliclyVisible).length;
+          return jsonResponse({
+            success: true,
+            deletedId: productId,
+            existedInD1: Boolean(existingRow),
+            verifiedDeleted: true,
+            products: remainingProducts,
+            count: remainingProducts.length,
+            totalCount: remainingProducts.length,
+            publicCount,
+            ...r2Cleanup,
+            timestamp: new Date().toISOString()
+          });
+        }
+      }
+
       if (pathname === '/api/d1/products' || pathname === '/api/db/products') {
         if (request.method === 'GET') {
-          const { results } = await db.prepare(`SELECT data FROM products ORDER BY updated_at DESC`).all();
-          let products = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
-          if (products.length === 0) {
-            const rtdb = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/products.json`);
-            if (rtdb) products = Array.isArray(rtdb) ? rtdb.filter(Boolean) : Object.values(rtdb);
-          }
-          return jsonResponse({ success: true, products });
+          const scope = String(url.searchParams.get('scope') || '').toLowerCase();
+          const allProducts = await getAllProductsFromD1(db, true);
+          const publicProducts = allProducts.filter(isProductPubliclyVisible);
+          const products = scope === 'public' ? publicProducts : allProducts;
+          return jsonResponse({
+            success: true,
+            products,
+            count: products.length,
+            totalCount: allProducts.length,
+            publicCount: publicProducts.length,
+            source: 'cloudflare_d1',
+            databaseId: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
+            timestamp: new Date().toISOString()
+          });
         }
+
         if (request.method === 'POST') {
-          const body: any = await request.json();
-          const prods = Array.isArray(body) ? body : Array.isArray(body.products) ? body.products : body.product ? [body.product] : [];
-          const now = new Date().toISOString();
-          for (const p of prods) {
-            if (!p?.id) continue;
-            await db.prepare(`INSERT INTO products (id, title, data, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET title=?2, data=?3, updated_at=?4`)
-              .bind(p.id, p.title || '', JSON.stringify(p), now)
-              .run();
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid product payload' }, 400);
           }
-          return jsonResponse({ success: true, saved: prods.length });
+
+          const prods = Array.isArray(body)
+            ? body
+            : Array.isArray(body.products)
+            ? body.products
+            : body.product
+            ? [body.product]
+            : [body];
+
+          const now = new Date().toISOString();
+          const deletedIds = await getDeletedProductIdsFromD1(db);
+          const savedIds: string[] = [];
+          let lastSavedProduct: any = null;
+
+          for (const rawP of prods) {
+            if (!rawP || typeof rawP !== 'object' || !rawP.title) continue;
+            const p = {
+              ...rawP,
+              id: String(rawP.id || `${rawP.type || 'item'}-${Date.now()}`).trim(),
+              createdAt: rawP.createdAt || now,
+              updatedAt: now
+            };
+            await upsertProductInD1(db, p, now);
+            deletedIds.delete(p.id);
+            savedIds.push(p.id);
+            lastSavedProduct = p;
+          }
+
+          if (savedIds.length === 0) {
+            return jsonResponse({ success: false, error: 'No valid product provided (title required)' }, 400);
+          }
+
+          await Promise.all([
+            saveDeletedProductIdsToD1(db, deletedIds),
+            setStoreConfigJson(db, 'products_d1_initialized', true)
+          ]);
+
+          // Verify saved records actually exist in D1
+          const allAfter = await getAllProductsFromD1(db, false);
+          const allAfterIds = new Set(allAfter.map((p: any) => p.id));
+          const missingIds = savedIds.filter(id => !allAfterIds.has(id));
+          if (missingIds.length > 0) {
+            return jsonResponse({
+              success: false,
+              verified: false,
+              error: `Database verification failed for product ID(s): ${missingIds.join(', ')}`
+            }, 500);
+          }
+
+          const rtdbWrites = savedIds
+            .map(id => allAfter.find((p: any) => p.id === id))
+            .filter(Boolean)
+            .map((p: any) => putRtdbJson(`products/${encodeURIComponent(p.id)}`, p));
+          await Promise.allSettled([...rtdbWrites, purgeWorkerProductCache(url)]);
+
+          const publicCount = allAfter.filter(isProductPubliclyVisible).length;
+          return jsonResponse({
+            success: true,
+            verified: true,
+            saved: savedIds.length,
+            product: lastSavedProduct ? (allAfter.find((p: any) => p.id === lastSavedProduct.id) || lastSavedProduct) : undefined,
+            products: allAfter,
+            count: allAfter.length,
+            totalCount: allAfter.length,
+            publicCount,
+            timestamp: now
+          });
+        }
+
+        if (request.method === 'DELETE') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const id = String(url.searchParams.get('id') || '').trim();
+          if (!id) return jsonResponse({ success: false, error: 'Product id query param required' }, 400);
+
+          const existingRow: any = await db.prepare(`SELECT * FROM products WHERE id = ?1`).bind(id).first();
+          const candidateR2Keys = existingRow ? collectProductR2Keys(parseD1ProductRow(existingRow)) : [];
+
+          await db.prepare(`DELETE FROM products WHERE id = ?1`).bind(id).run();
+          const stillExists: any = await db.prepare(`SELECT id FROM products WHERE id = ?1`).bind(id).first();
+          if (stillExists) {
+            return jsonResponse({ success: false, verifiedDeleted: false, error: `Failed to delete product "${id}" from D1.` }, 500);
+          }
+
+          const deletedIds = await getDeletedProductIdsFromD1(db);
+          deletedIds.add(id);
+          await Promise.all([
+            saveDeletedProductIdsToD1(db, deletedIds),
+            setStoreConfigJson(db, 'products_d1_initialized', true)
+          ]);
+
+          const remainingProducts = await getAllProductsFromD1(db, false);
+          const r2Cleanup = await deleteUnreferencedR2Keys(env, db, candidateR2Keys, remainingProducts);
+
+          await Promise.allSettled([
+            deleteRtdbJson(`products/${encodeURIComponent(id)}`),
+            purgeWorkerProductCache(url)
+          ]);
+
+          return jsonResponse({
+            success: true,
+            deletedId: id,
+            verifiedDeleted: true,
+            products: remainingProducts,
+            count: remainingProducts.length,
+            totalCount: remainingProducts.length,
+            publicCount: remainingProducts.filter(isProductPubliclyVisible).length,
+            ...r2Cleanup
+          });
         }
       }
 
       if (pathname === '/api/db/orders') {
         if (request.method === 'GET') {
-          const { results } = await db.prepare(`SELECT data FROM orders ORDER BY updated_at DESC`).all();
-          const orders = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
-          return jsonResponse({ success: true, orders });
+          const { results } = await db.prepare(`SELECT * FROM orders`).all();
+          const orders = (results || []).map(parseD1GenericRow).filter(Boolean);
+          orders.sort((a: any, b: any) => {
+            const tA = a.orderDate ? new Date(a.orderDate).getTime() : 0;
+            const tB = b.orderDate ? new Date(b.orderDate).getTime() : 0;
+            return tB - tA;
+          });
+          return jsonResponse({ success: true, orders, count: orders.length });
         }
         if (request.method === 'POST') {
           const o: any = await request.json();
           if (o?.id) {
-            await db.prepare(`INSERT OR REPLACE INTO orders (id, data, updated_at) VALUES (?1, ?2, ?3)`)
-              .bind(o.id, JSON.stringify(o), new Date().toISOString())
-              .run();
+            const cols = await getTableCols(db, 'orders');
+            const now = new Date().toISOString();
+            if (cols.has('userEmail') && cols.has('items')) {
+              await db
+                .prepare(
+                  `INSERT INTO orders (id, userId, userEmail, userName, items, totalAmount, paymentId, razorpayOrderId, paymentStatus, shippingAddress, status, orderDate, invoiceNumber, notes)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                   ON CONFLICT(id) DO UPDATE SET
+                     status=?11, paymentStatus=?9, paymentId=?7, notes=?14, items=?5, totalAmount=?6`
+                )
+                .bind(
+                  o.id, o.userId || '', o.userEmail || o.customerEmail || '', o.userName || o.customerName || '',
+                  JSON.stringify(o.items || []), Number(o.totalAmount || 0), o.paymentId || '', o.razorpayOrderId || '',
+                  o.paymentStatus || '', JSON.stringify(o.shippingAddress || {}), o.status || 'new',
+                  o.orderDate || now, o.invoiceNumber || '', o.notes || ''
+                )
+                .run();
+              if (cols.has('data')) {
+                await db.prepare(`UPDATE orders SET data = ?1, updated_at = ?2 WHERE id = ?3`).bind(JSON.stringify(o), now, o.id).run().catch(() => {});
+              }
+            } else {
+              await db
+                .prepare(`INSERT OR REPLACE INTO orders (id, data, updated_at) VALUES (?1, ?2, ?3)`)
+                .bind(o.id, JSON.stringify(o), now)
+                .run();
+            }
           }
           return jsonResponse({ success: true });
         }
       }
 
+      const orderStatusMatch = pathname.match(/^\/api\/db\/orders\/([^/]+)\/status$/);
+      if (orderStatusMatch && request.method === 'PUT') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(orderStatusMatch[1]);
+        const body: any = await request.json().catch(() => ({}));
+        const status = String(body.status || '').trim();
+        if (!status) return jsonResponse({ success: false, error: 'status required' }, 400);
+        const row: any = await db.prepare(`SELECT * FROM orders WHERE id = ?`).bind(id).first();
+        if (!row) return jsonResponse({ success: false, error: 'Order not found' }, 404);
+        const existing = parseD1GenericRow(row) || { id };
+        const updated = { ...existing, status, ...(body.notes !== undefined ? { notes: body.notes } : {}), updatedAt: new Date().toISOString() };
+        const cols = await getTableCols(db, 'orders');
+        if (cols.has('status')) {
+          await db.prepare(`UPDATE orders SET status = ?1 WHERE id = ?2`).bind(status, id).run();
+        }
+        if (cols.has('data')) {
+          await db.prepare(`UPDATE orders SET data = ?1, updated_at = ?2 WHERE id = ?3`).bind(JSON.stringify(updated), updated.updatedAt, id).run();
+        }
+        await putRtdbJson(`orders/${encodeURIComponent(id)}`, updated);
+        return jsonResponse({ success: true, order: updated });
+      }
+
+      if (pathname === '/api/db/orders/batch-delete' && request.method === 'POST') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const body: any = await request.json().catch(() => ({}));
+        const ids = Array.isArray(body?.ids) ? body.ids.filter(Boolean) : [];
+        for (const id of ids) {
+          await db.prepare(`DELETE FROM orders WHERE id = ?`).bind(String(id)).run();
+          await deleteRtdbJson(`orders/${encodeURIComponent(String(id))}`);
+        }
+        return jsonResponse({ success: true, deletedCount: ids.length });
+      }
+
+      const orderDeleteMatch = pathname.match(/^\/api\/db\/orders\/([^/]+)$/);
+      if (orderDeleteMatch && request.method === 'DELETE') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(orderDeleteMatch[1]);
+        await db.prepare(`DELETE FROM orders WHERE id = ?`).bind(id).run();
+        await deleteRtdbJson(`orders/${encodeURIComponent(id)}`);
+        return jsonResponse({ success: true, deletedId: id });
+      }
+
       if (pathname === '/api/db/banners') {
-        const { results } = await db.prepare(`SELECT data FROM banners ORDER BY updated_at DESC`).all();
-        const banners = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
-        return jsonResponse({ success: true, banners });
+        if (request.method === 'GET') {
+          const { results } = await db.prepare(`SELECT * FROM banners`).all();
+          const banners = (results || []).map(parseD1GenericRow).filter(Boolean);
+          return jsonResponse({ success: true, banners, count: banners.length });
+        }
+        if (request.method === 'POST') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const b: any = await request.json().catch(() => null);
+          if (!b?.id) return jsonResponse({ success: false, error: 'Banner id required' }, 400);
+          const now = new Date().toISOString();
+          await db.prepare(`INSERT OR REPLACE INTO banners (id, data, updated_at) VALUES (?1, ?2, ?3)`).bind(b.id, JSON.stringify(b), now).run();
+          await putRtdbJson(`banners/${encodeURIComponent(b.id)}`, b);
+          return jsonResponse({ success: true, banner: b });
+        }
       }
 
-      if (pathname === '/api/coupons' && request.method === 'GET') {
-        const { results } = await db.prepare(`SELECT data FROM coupons`).all();
-        const coupons = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
-        return jsonResponse({ success: true, coupons });
+      const bannerDeleteMatch = pathname.match(/^\/api\/db\/banners\/([^/]+)$/);
+      if (bannerDeleteMatch && request.method === 'DELETE') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(bannerDeleteMatch[1]);
+        await db.prepare(`DELETE FROM banners WHERE id = ?`).bind(id).run();
+        await deleteRtdbJson(`banners/${encodeURIComponent(id)}`);
+        return jsonResponse({ success: true, deletedId: id });
       }
 
-      if (pathname === '/api/reviews' && request.method === 'GET') {
-        const { results } = await db.prepare(`SELECT data FROM reviews`).all();
-        const reviews = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
-        return jsonResponse({ success: true, reviews });
+      if (pathname === '/api/coupons') {
+        if (request.method === 'GET') {
+          const { results } = await db.prepare(`SELECT * FROM coupons`).all();
+          const coupons = (results || []).map(parseD1GenericRow).filter(Boolean);
+          return jsonResponse({ success: true, coupons, count: coupons.length });
+        }
+        if (request.method === 'POST') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const c: any = await request.json().catch(() => null);
+          const code = String(c?.code || '').trim().toUpperCase();
+          if (!code) return jsonResponse({ success: false, error: 'Coupon code required' }, 400);
+          const now = new Date().toISOString();
+          const payload = { ...c, id: c.id || code, code, active: c.active !== false, updatedAt: now };
+          await db.prepare(`INSERT OR REPLACE INTO coupons (code, data, updated_at) VALUES (?1, ?2, ?3)`).bind(code, JSON.stringify(payload), now).run();
+          await putRtdbJson(`coupons/${encodeURIComponent(code)}`, payload);
+          return jsonResponse({ success: true, coupon: payload });
+        }
+      }
+
+      const couponIdMatch = pathname.match(/^\/api\/coupons\/([^/]+)$/);
+      if (couponIdMatch && request.method === 'DELETE') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(couponIdMatch[1]);
+        await db.prepare(`DELETE FROM coupons WHERE code = ?1 OR code = ?2`).bind(id, id.toUpperCase()).run();
+        await deleteRtdbJson(`coupons/${encodeURIComponent(id.toUpperCase())}`);
+        return jsonResponse({ success: true, deletedId: id });
+      }
+
+      if (pathname === '/api/coupons/validate' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const code = String(body?.code || '').trim().toUpperCase();
+        const orderAmount = Number(body?.orderAmount ?? body?.amount ?? 0);
+        const { results } = await db.prepare(`SELECT * FROM coupons`).all();
+        const coupons = (results || []).map(parseD1GenericRow).filter(Boolean);
+        const found = coupons.find((c: any) => String(c?.code || '').toUpperCase() === code);
+        if (!found || found.active === false) {
+          return jsonResponse({ success: false, valid: false, error: 'Invalid or inactive coupon code.' }, 404);
+        }
+        if (found.expiryDate && new Date(found.expiryDate).getTime() < Date.now()) {
+          return jsonResponse({ success: false, valid: false, error: 'This coupon has expired.' }, 400);
+        }
+        if (found.minAmount && orderAmount < Number(found.minAmount)) {
+          return jsonResponse({ success: false, valid: false, error: `Minimum order ₹${found.minAmount} required.` }, 400);
+        }
+        let discountAmount = found.discountType === 'percentage'
+          ? Math.round((orderAmount * Number(found.discountValue || 0)) / 100)
+          : Number(found.discountValue || 0);
+        if (found.maxDiscount && discountAmount > Number(found.maxDiscount)) {
+          discountAmount = Number(found.maxDiscount);
+        }
+        discountAmount = Math.max(0, Math.min(discountAmount, orderAmount));
+        return jsonResponse({ success: true, valid: true, coupon: found, discountAmount, finalAmount: orderAmount - discountAmount });
+      }
+
+      if (pathname === '/api/reviews') {
+        if (request.method === 'GET') {
+          const { results } = await db.prepare(`SELECT * FROM reviews`).all();
+          const reviews = (results || []).map(parseD1GenericRow).filter(Boolean);
+          return jsonResponse({ success: true, reviews, count: reviews.length });
+        }
+        if (request.method === 'POST') {
+          const r: any = await request.json().catch(() => null);
+          if (!r || !r.comment) return jsonResponse({ success: false, error: 'Review comment required' }, 400);
+          const id = r.id || `rev-${Date.now()}`;
+          const now = new Date().toISOString();
+          const payload = { ...r, id, createdAt: r.createdAt || now, updatedAt: now };
+          await db.prepare(`INSERT OR REPLACE INTO reviews (id, product_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)`).bind(id, r.productId || 'general', JSON.stringify(payload), now).run();
+          await putRtdbJson(`reviews/${encodeURIComponent(id)}`, payload);
+          return jsonResponse({ success: true, review: payload });
+        }
+      }
+
+      const reviewIdMatch = pathname.match(/^\/api\/reviews\/([^/]+)$/);
+      if (reviewIdMatch) {
+        const id = decodeURIComponent(reviewIdMatch[1]);
+        if (request.method === 'PUT') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const patch: any = await request.json().catch(() => ({}));
+          const row: any = await db.prepare(`SELECT * FROM reviews WHERE id = ?`).bind(id).first();
+          const existing = row ? (parseD1GenericRow(row) || { id }) : { id };
+          const updated = { ...existing, ...patch, id, updatedAt: new Date().toISOString() };
+          await db.prepare(`INSERT OR REPLACE INTO reviews (id, product_id, data, updated_at) VALUES (?1, ?2, ?3, ?4)`).bind(id, updated.productId || 'general', JSON.stringify(updated), updated.updatedAt).run();
+          return jsonResponse({ success: true, review: updated });
+        }
+        if (request.method === 'DELETE') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          await db.prepare(`DELETE FROM reviews WHERE id = ?`).bind(id).run();
+          await deleteRtdbJson(`reviews/${encodeURIComponent(id)}`);
+          return jsonResponse({ success: true, deletedId: id });
+        }
+      }
+
+      // -------------------------------------------------------------
+      // SUPPORT MESSAGES (/api/db/support)
+      // -------------------------------------------------------------
+      if (pathname === '/api/db/support') {
+        if (request.method === 'GET') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const { results } = await db.prepare(`SELECT * FROM support_messages ORDER BY created_at DESC`).all();
+          const messages = (results || []).map(parseD1GenericRow).filter(Boolean);
+          return jsonResponse({ success: true, messages, count: messages.length });
+        }
+        if (request.method === 'POST') {
+          const m: any = await request.json().catch(() => null);
+          if (!m || !m.message) return jsonResponse({ success: false, error: 'Message content required' }, 400);
+          const id = m.id || `sup-${Date.now()}`;
+          const now = new Date().toISOString();
+          const payload = { ...m, id, status: m.status || 'unread', createdAt: m.createdAt || now };
+          await db.prepare(`INSERT OR REPLACE INTO support_messages (id, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)`).bind(id, payload.status, JSON.stringify(payload), payload.createdAt, now).run();
+          await putRtdbJson(`support_messages/${encodeURIComponent(id)}`, payload);
+          return jsonResponse({ success: true, message: payload });
+        }
+      }
+
+      const supportStatusMatch = pathname.match(/^\/api\/db\/support\/([^/]+)\/status$/);
+      if (supportStatusMatch && request.method === 'PUT') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(supportStatusMatch[1]);
+        const body: any = await request.json().catch(() => ({}));
+        const row: any = await db.prepare(`SELECT * FROM support_messages WHERE id = ?`).bind(id).first();
+        if (!row) return jsonResponse({ success: false, error: 'Support message not found' }, 404);
+        const updated = { ...(parseD1GenericRow(row) || { id }), status: body.status || 'read', updatedAt: new Date().toISOString() };
+        await db.prepare(`UPDATE support_messages SET status=?1, data=?2, updated_at=?3 WHERE id=?4`).bind(updated.status, JSON.stringify(updated), updated.updatedAt, id).run();
+        return jsonResponse({ success: true, message: updated });
+      }
+
+      const supportDelMatch = pathname.match(/^\/api\/db\/support\/([^/]+)$/);
+      if (supportDelMatch && request.method === 'DELETE') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const id = decodeURIComponent(supportDelMatch[1]);
+        await db.prepare(`DELETE FROM support_messages WHERE id = ?`).bind(id).run();
+        await deleteRtdbJson(`support_messages/${encodeURIComponent(id)}`);
+        return jsonResponse({ success: true, deletedId: id });
+      }
+
+      // -------------------------------------------------------------
+      // USERS (/api/db/users, /api/user/sync-profile)
+      // -------------------------------------------------------------
+      if (pathname === '/api/db/users' && request.method === 'GET') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const { results } = await db.prepare(`SELECT * FROM users`).all();
+        const users = (results || []).map(parseD1GenericRow).filter(Boolean).map((u: any) => {
+          const { passwordHash: _ph, password: _p, ...safe } = u;
+          return safe;
+        });
+        return jsonResponse({ success: true, users, count: users.length });
+      }
+
+      if (pathname === '/api/user/sync-profile' && request.method === 'POST') {
+        const u: any = await request.json().catch(() => null);
+        if (!u?.email) return jsonResponse({ success: false, error: 'email required' }, 400);
+        const email = String(u.email).toLowerCase().trim();
+        const id = String(u.uid || u.id || email);
+        const now = new Date().toISOString();
+        const safeProfile = {
+          uid: id,
+          email,
+          displayName: String(u.displayName || u.name || email.split('@')[0]),
+          photoURL: u.photoURL || u.avatarUrl || '',
+          phoneNumber: u.phoneNumber || '',
+          role: ADMIN_EMAILS.has(email) ? 'admin' : 'user',
+          createdAt: u.createdAt || now,
+          updatedAt: now
+        };
+        await db.prepare(`INSERT OR REPLACE INTO users (id, email, data, updated_at) VALUES (?1, ?2, ?3, ?4)`).bind(id, email, JSON.stringify(safeProfile), now).run();
+        return jsonResponse({ success: true, user: safeProfile });
+      }
+
+      // -------------------------------------------------------------
+      // FREE TRIAL TEST PROMOTIONAL POPUP + BACKEND AUTHORIZATION
+      // -------------------------------------------------------------
+      if (pathname === '/api/free-trial') {
+        if (request.method === 'GET') {
+          const state = await getFreeTrialStateFromD1(db);
+          return jsonResponse({ success: true, ...state });
+        }
+        if (request.method === 'POST') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') {
+            return jsonResponse({ success: false, error: 'Invalid free trial configuration' }, 400);
+          }
+
+          const selectedTestId = body.selectedTestId ? String(body.selectedTestId).trim() : null;
+          let enabled = Boolean(body.enabled);
+          let warning: string | null = null;
+          let autoDisabled = false;
+
+          if (enabled && !selectedTestId) {
+            enabled = false;
+            autoDisabled = true;
+            warning = 'Select a published mock test before enabling the Free Trial popup.';
+          } else if (selectedTestId) {
+            const tests = await getAllTestsFromD1(db);
+            const t = tests.find((x: any) => x.id === selectedTestId);
+            if (!t) {
+              enabled = false;
+              autoDisabled = true;
+              warning = `Selected test "${selectedTestId}" does not exist in production D1. Popup kept disabled.`;
+            } else if (t.status === 'draft' || t.visibility === 'draft' || t.visibility === 'unlisted') {
+              enabled = false;
+              autoDisabled = true;
+              warning = `Selected test "${t.title}" is unpublished/unlisted. Publish it first before enabling the Free Trial popup.`;
+            } else {
+              const qs = await getQuestionsForTestFromD1(db, t.id);
+              if (qs.length === 0) {
+                enabled = false;
+                autoDisabled = true;
+                warning = `Selected test "${t.title}" has 0 questions. Add questions before enabling the Free Trial popup.`;
+              }
+            }
+          }
+
+          const allowedFreq = new Set(['every_visit', 'once_per_session', 'once_per_day']);
+          const allowedPolicy = new Set(['unlimited', 'once_per_user', 'once_per_day']);
+          const now = new Date().toISOString();
+          const savedConfig = {
+            ...DEFAULT_FREE_TRIAL_WORKER_CONFIG,
+            enabled,
+            selectedTestId,
+            promoTitle: String(body.promoTitle || DEFAULT_FREE_TRIAL_WORKER_CONFIG.promoTitle).slice(0, 120),
+            promoDescription: String(body.promoDescription || DEFAULT_FREE_TRIAL_WORKER_CONFIG.promoDescription).slice(0, 400),
+            badgeLabel: String(body.badgeLabel || DEFAULT_FREE_TRIAL_WORKER_CONFIG.badgeLabel).slice(0, 40),
+            ctaText: String(body.ctaText || DEFAULT_FREE_TRIAL_WORKER_CONFIG.ctaText).slice(0, 50),
+            bannerImageUrl: String(body.bannerImageUrl || DEFAULT_FREE_TRIAL_WORKER_CONFIG.bannerImageUrl).slice(0, 500),
+            durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
+            frequency: allowedFreq.has(body.frequency) ? body.frequency : 'once_per_session',
+            attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : 'unlimited',
+            autoDisabled,
+            warning,
+            updatedAt: now,
+            updatedBy: auth.email || 'admin'
+          };
+          await setStoreConfigJson(db, 'free_trial_config', savedConfig);
+          await putRtdbJson('config/free_trial_config', savedConfig);
+          const refreshed = await getFreeTrialStateFromD1(db);
+          return jsonResponse({ success: true, ...refreshed });
+        }
+      }
+
+      if (pathname === '/api/free-trial/authorize' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const requestedTestId = String(body?.testId || '').trim();
+        const userId = String(body?.userId || 'guest-trial-user').trim();
+        const userEmail = String(body?.userEmail || '').toLowerCase().trim();
+        const userName = String(body?.userName || 'NEET Aspirant').trim();
+
+        const state = await getFreeTrialStateFromD1(db);
+        if (!state.config.enabled || !state.config.selectedTestId || !state.available || !state.test) {
+          return jsonResponse({
+            success: false,
+            authorized: false,
+            error: state.warning || 'Free trial test is currently unavailable.'
+          }, 403);
+        }
+
+        // Strict backend authorization: URL testId tampering CANNOT unlock any other paid test!
+        if (requestedTestId !== state.config.selectedTestId) {
+          return jsonResponse({
+            success: false,
+            authorized: false,
+            error: 'Unauthorized: This test is not the active free trial test.'
+          }, 403);
+        }
+
+        // Enforce admin-configured attempt policy
+        const policy = state.config.attemptPolicy || 'unlimited';
+        if (policy !== 'unlimited') {
+          const { results } = await db
+            .prepare(`SELECT status, submitted_at, started_at, user_id, user_email FROM free_trial_attempts WHERE test_id = ?1`)
+            .bind(requestedTestId)
+            .all();
+          const matching = (results || []).filter((r: any) => {
+            const matchEmail = userEmail && String(r.user_email || '').toLowerCase() === userEmail;
+            const matchUid = userId && userId !== 'guest-trial-user' && r.user_id === userId;
+            return matchEmail || matchUid;
+          });
+          const submitted = matching.filter((r: any) => r.status === 'submitted' || r.status === 'timed_out');
+          if (policy === 'once_per_user' && submitted.length > 0) {
+            return jsonResponse({
+              success: false,
+              authorized: false,
+              alreadyAttempted: true,
+              error: 'You have already completed this free trial test. Explore our full mock test series to practice more!'
+            }, 403);
+          }
+          if (policy === 'once_per_day') {
+            const today = new Date().toISOString().slice(0, 10);
+            const doneToday = submitted.some((r: any) => String(r.submitted_at || r.started_at || '').slice(0, 10) === today);
+            if (doneToday) {
+              return jsonResponse({
+                success: false,
+                authorized: false,
+                alreadyAttempted: true,
+                error: 'Daily limit reached for this free trial test. Please come back tomorrow!'
+              }, 403);
+            }
+          }
+        }
+
+        const trialAttemptId = `trial-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const now = new Date().toISOString();
+        const attemptRecord = {
+          id: trialAttemptId,
+          testId: state.test.id,
+          testTitle: state.test.title,
+          userId,
+          userEmail,
+          userName,
+          startedAt: now,
+          status: 'in_progress'
+        };
+        await db
+          .prepare(
+            `INSERT INTO free_trial_attempts (id, test_id, user_id, user_email, status, score, data, started_at, submitted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, NULL)`
+          )
+          .bind(trialAttemptId, state.test.id, userId, userEmail, 'in_progress', JSON.stringify(attemptRecord), now)
+          .run();
+
+        const durationOverride = state.config.durationOverrideMinutes ? Number(state.config.durationOverrideMinutes) : null;
+        return jsonResponse({
+          success: true,
+          authorized: true,
+          trialAttemptId,
+          durationOverrideMinutes: durationOverride,
+          test: {
+            ...state.test,
+            durationMinutes: durationOverride || state.test.durationMinutes || 180
+          }
+        });
+      }
+
+      if (pathname === '/api/free-trial/attempts') {
+        if (request.method === 'GET') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const testId = url.searchParams.get('testId');
+          const { results } = testId
+            ? await db.prepare(`SELECT data FROM free_trial_attempts WHERE test_id = ?1 ORDER BY started_at DESC LIMIT 200`).bind(testId).all()
+            : await db.prepare(`SELECT data FROM free_trial_attempts ORDER BY started_at DESC LIMIT 200`).all();
+          const attempts = (results || []).map((r: any) => { try { return JSON.parse(r.data); } catch { return null; } }).filter(Boolean);
+          return jsonResponse({ success: true, attempts, count: attempts.length });
+        }
+        if (request.method === 'POST') {
+          const att: any = await request.json().catch(() => null);
+          if (!att?.id || !att?.testId) {
+            return jsonResponse({ success: false, error: 'id and testId required' }, 400);
+          }
+          // Ensure recorded testId matches active free trial (or already started session ID)
+          const existingRow: any = await db.prepare(`SELECT id, test_id, data FROM free_trial_attempts WHERE id = ?1`).bind(att.id).first();
+          if (!existingRow) {
+            const state = await getFreeTrialStateFromD1(db);
+            if (att.testId !== state.config.selectedTestId) {
+              return jsonResponse({ success: false, error: 'Unauthorized trial attempt record' }, 403);
+            }
+          }
+          const now = new Date().toISOString();
+          const merged = {
+            ...(existingRow?.data ? (() => { try { return JSON.parse(existingRow.data); } catch { return {}; } })() : {}),
+            ...att,
+            submittedAt: att.submittedAt || (att.status !== 'in_progress' ? now : undefined)
+          };
+          await db
+            .prepare(
+              `INSERT OR REPLACE INTO free_trial_attempts (id, test_id, user_id, user_email, status, score, data, started_at, submitted_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`
+            )
+            .bind(
+              merged.id,
+              merged.testId,
+              merged.userId || 'guest-trial-user',
+              String(merged.userEmail || '').toLowerCase(),
+              merged.status || 'submitted',
+              merged.score !== undefined ? Number(merged.score) : null,
+              JSON.stringify(merged),
+              merged.startedAt || now,
+              merged.submittedAt || null
+            )
+            .run();
+          return jsonResponse({ success: true, attempt: merged });
+        }
+      }
+
+      // -------------------------------------------------------------
+      // COMPLETE DATABASE & STORAGE AUDIT (ADMIN ONLY)
+      // -------------------------------------------------------------
+      if (pathname === '/api/db/audit' && request.method === 'GET') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const safeCount = async (table: string): Promise<number> => {
+          try {
+            const row: any = await db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).first();
+            return Number(row?.cnt || 0);
+          } catch {
+            return -1;
+          }
+        };
+        const [
+          productsTotal, mockTestsTotal, mockQuestionsRows, categoriesTotal,
+          ordersTotal, usersTotal, bannersTotal, couponsTotal, reviewsTotal,
+          supportTotal, mockPurchasesTotal, paidAttemptsTotal, trialAttemptsTotal, parserJobsTotal
+        ] = await Promise.all([
+          safeCount('products'),
+          safeCount('mock_tests'),
+          safeCount('mock_questions'),
+          safeCount('test_categories'),
+          safeCount('orders'),
+          safeCount('users'),
+          safeCount('banners'),
+          safeCount('coupons'),
+          safeCount('reviews'),
+          safeCount('support_messages'),
+          safeCount('mock_purchases'),
+          safeCount('mock_test_attempts'),
+          safeCount('free_trial_attempts'),
+          safeCount('parser2_jobs')
+        ]);
+        const productsList = await getAllProductsFromD1(db, false);
+        const testsList = await getAllTestsFromD1(db);
+        const freeTrial = await getFreeTrialStateFromD1(db);
+        return jsonResponse({
+          success: true,
+          platform: 'cloudflare_workers',
+          databaseName: 'neetmbbsdoctorsstore',
+          databaseId: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
+          hasR2Bucket: Boolean(env.R2_BUCKET),
+          r2Bucket: 'ncertify',
+          modules: {
+            products: { total: productsTotal, public: productsList.filter(isProductPubliclyVisible).length },
+            books: { total: productsList.filter((p: any) => p.type === 'book').length },
+            pdfs: { total: productsList.filter((p: any) => p.type === 'pdf').length },
+            mockTests: {
+              total: mockTestsTotal,
+              published: testsList.filter((t: any) => t.status === 'published' && t.visibility !== 'draft' && t.visibility !== 'unlisted').length
+            },
+            mockQuestionsTables: { rows: mockQuestionsRows },
+            testCategories: { total: categoriesTotal },
+            orders: { total: ordersTotal },
+            users: { total: usersTotal },
+            banners: { total: bannersTotal },
+            coupons: { total: couponsTotal },
+            reviews: { total: reviewsTotal },
+            supportMessages: { total: supportTotal },
+            mockPurchases: { total: mockPurchasesTotal },
+            paidAttempts: { total: paidAttemptsTotal },
+            freeTrialAttempts: { total: trialAttemptsTotal },
+            parser2Jobs: { total: parserJobsTotal }
+          },
+          freeTrial: {
+            enabled: freeTrial.config.enabled,
+            available: freeTrial.available,
+            selectedTestId: freeTrial.config.selectedTestId,
+            warning: freeTrial.warning
+          },
+          timestamp: new Date().toISOString()
+        });
       }
 
       // -------------------------------------------------------------
@@ -1743,6 +3283,13 @@ export default {
         success: false,
         error: `Endpoint ${request.method} ${pathname} requires the Node.js background parser service or is not yet enabled on Cloudflare Workers.`
       }, 404);
+      } catch (apiErr: any) {
+        console.error('Worker API error:', request.method, pathname, apiErr);
+        return jsonResponse({
+          success: false,
+          error: `Worker API error on ${request.method} ${pathname}: ${apiErr?.message || String(apiErr)}`
+        }, 500);
+      }
     }
 
     // Fallback: Serve static assets via Cloudflare Assets Binding

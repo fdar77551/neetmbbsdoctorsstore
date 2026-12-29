@@ -29,7 +29,8 @@ import {
   RefreshCw,
   Upload,
   X,
-  Table as TableIcon
+  Table as TableIcon,
+  Files
 } from 'lucide-react';
 import {
   Parser2Job,
@@ -55,6 +56,7 @@ import { Parser2PublishModal } from './Parser2PublishModal';
 import { Parser2AnswerKeyModal } from './Parser2AnswerKeyModal';
 import { Parser2ManualImportModal } from './Parser2ManualImportModal';
 import { Parser2DiagnosticsPanel } from './Parser2DiagnosticsPanel';
+import { Parser2BatchDashboard } from './Parser2BatchDashboard';
 
 const ACTIVE_STATUS_SET = new Set<Parser2JobStatus>([
   'uploaded',
@@ -104,6 +106,8 @@ export const Parser2Dashboard: React.FC = () => {
 
   // Modals
   const [isCreatorOpen, setIsCreatorOpen] = useState(false);
+  const [creatorInitialMode, setCreatorInitialMode] = useState<'single' | 'batch'>('single');
+  const [focusedBatchId, setFocusedBatchId] = useState<string | null>(null);
   const [isManualImportOpen, setIsManualImportOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isValidationModalOpen, setIsValidationModalOpen] = useState(false);
@@ -129,44 +133,102 @@ export const Parser2Dashboard: React.FC = () => {
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [isLoadingJobData, setIsLoadingJobData] = useState(false);
+  const [jobDetailError, setJobDetailError] = useState<string | null>(null);
   const [deleteConfirmJobId, setDeleteConfirmJobId] = useState<string | null>(null);
 
   const logEndRef = useRef<HTMLDivElement>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const jobLoadSeqRef = useRef<number>(0);
 
   const triggerToast = (msg: string) => {
     setToastMessage(msg);
     setTimeout(() => setToastMessage(null), 4000);
   };
 
-  // 1. Fetch all jobs (always sorted newest-first from backend)
-  const fetchJobs = async () => {
-    try {
-      const res = await fetch('/api/parser2/jobs', {
-        headers: getAdminRequestHeaders()
-      });
-      const ct = res.headers.get('content-type') || '';
-      if (!res.ok || !ct.includes('application/json')) {
-        const msg = !ct.includes('application/json')
-          ? `Parser API returned non-JSON response (${res.status}). Check Worker /api/parser2/* routing and D1 bindings.`
-          : `Failed to fetch parsing jobs (HTTP ${res.status}).`;
-        setApiError(msg);
-        return;
-      }
-      const data = await res.json();
-      if (data.success && Array.isArray(data.jobs)) {
-        setApiError(null);
-        setJobs(data.jobs);
-        setSelectedJobId(prev => {
-          if (prev && data.jobs.some((j: Parser2Job) => j.id === prev)) return prev;
-          return data.jobs.length > 0 ? data.jobs[0].id : null;
+  // Resilient JSON fetcher: sends admin headers, disables stale browser cache,
+  // and retries briefly on transient HTML wake-up (200 text/html) or 502/503/504 responses.
+  const fetchParserJson = async (url: string, maxRetries = 2): Promise<{ ok: boolean; status: number; data: any; error?: string }> => {
+    let lastError = 'Parser API did not return valid JSON.';
+    let lastStatus = 0;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const res = await fetch(url, {
+          headers: getAdminRequestHeaders(),
+          cache: 'no-store',
+          credentials: 'same-origin'
         });
-      } else {
-        setApiError(data.error || 'Parser API returned unsuccessful response.');
+        lastStatus = res.status;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const isJson = ct.includes('application/json');
+
+        if (isJson) {
+          const parsed = await res.json();
+          if (res.ok) {
+            return { ok: true, status: res.status, data: parsed };
+          }
+          lastError = parsed?.error || `Parser API error (HTTP ${res.status}).`;
+          if (res.status < 500 || attempt === maxRetries) {
+            return { ok: false, status: res.status, data: parsed, error: lastError };
+          }
+        } else {
+          lastError = `Parser API returned non-JSON response (${res.status}). The backend may be restarting — retrying...`;
+          if (attempt === maxRetries) {
+            return {
+              ok: false,
+              status: res.status,
+              data: null,
+              error: `Parser API returned non-JSON response (${res.status}). Click Retry Sync to reload.`
+            };
+          }
+        }
+      } catch (err: any) {
+        lastError = `Cannot reach Parser backend: ${err?.message || 'Network error'}`;
+        if (attempt === maxRetries) {
+          return { ok: false, status: lastStatus, data: null, error: lastError };
+        }
       }
-    } catch (e: any) {
-      const msg = `Cannot reach Parser backend: ${e?.message || 'Network error'}`;
-      setApiError(msg);
-      console.warn('Error fetching Parser2 jobs:', e);
+
+      await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+    }
+
+    return { ok: false, status: lastStatus, data: null, error: lastError };
+  };
+
+  // 1. Fetch all jobs (always sorted newest-first from backend)
+  const fetchJobs = async (alsoReloadSelected = false) => {
+    const result = await fetchParserJson('/api/parser2/jobs', 2);
+    if (!result.ok) {
+      setApiError(result.error || `Failed to fetch parsing jobs (HTTP ${result.status}).`);
+      return;
+    }
+
+    const data = result.data;
+    if (data?.success && Array.isArray(data.jobs)) {
+      const hadError = Boolean(apiError);
+      setApiError(null);
+      setJobs(data.jobs);
+
+      let nextSelectedId = selectedJobId;
+      if (!nextSelectedId || !data.jobs.some((j: Parser2Job) => j.id === nextSelectedId)) {
+        nextSelectedId = data.jobs.length > 0 ? data.jobs[0].id : null;
+        setSelectedJobId(nextSelectedId);
+      }
+
+      if (nextSelectedId) {
+        const matched = data.jobs.find((j: Parser2Job) => j.id === nextSelectedId) || null;
+        if (matched) {
+          setSelectedJob(prev => (prev && prev.id === matched.id ? { ...prev, ...matched } : matched));
+        }
+        if (alsoReloadSelected || hadError || jobDetailError) {
+          loadSelectedJobWorkspace(nextSelectedId, { silent: false });
+        }
+      } else {
+        setSelectedJob(null);
+      }
+    } else {
+      setApiError(data?.error || 'Parser API returned unsuccessful response.');
     }
   };
 
@@ -177,60 +239,114 @@ export const Parser2Dashboard: React.FC = () => {
   // Poll job list quickly whenever any job is active, otherwise every 15s (stable boolean dep)
   const hasActiveJob = jobs.some(j => isJobActiveStatus(j.status));
   useEffect(() => {
-    const timer = setInterval(fetchJobs, hasActiveJob ? 3500 : 15000);
+    const timer = setInterval(() => {
+      fetchJobs(false);
+    }, hasActiveJob ? 3500 : 15000);
     return () => clearInterval(timer);
   }, [hasActiveJob]);
 
   // 2. Fetch active job details
-  const fetchJobDetails = async (jobId: string) => {
-    try {
-      const res = await fetch(`/api/parser2/jobs/${jobId}`);
-      const data = await res.json();
-      if (data.success && data.job) {
-        setSelectedJob(data.job);
-        setPages(data.pages || []);
-        setLogs(data.logs || []);
-        if (data.validationReport) setValidationReport(data.validationReport);
-        else setValidationReport(null);
-      }
-    } catch (e) {
-      console.warn('Error fetching job details:', e);
+  const fetchJobDetails = async (jobId: string, seq?: number) => {
+    const result = await fetchParserJson(`/api/parser2/jobs/${encodeURIComponent(jobId)}`, 2);
+    if (seq !== undefined && seq !== jobLoadSeqRef.current) return false;
+    if (!result.ok) {
+      setJobDetailError(result.error || 'Failed to load test details.');
+      return false;
     }
+    const data = result.data;
+    if (data?.success && data.job) {
+      setJobDetailError(null);
+      setSelectedJob(data.job);
+      setPages(data.pages || []);
+      setLogs(data.logs || []);
+      if (data.validationReport) setValidationReport(data.validationReport);
+      else setValidationReport(null);
+      return true;
+    }
+    setJobDetailError(data?.error || 'Test details could not be loaded.');
+    return false;
   };
 
   // 3. Fetch questions & figures for selected job
-  const fetchJobQuestionsAndFigures = async (jobId: string) => {
-    try {
-      const [qRes, figRes] = await Promise.all([
-        fetch(`/api/parser2/jobs/${jobId}/questions`),
-        fetch(`/api/parser2/jobs/${jobId}/figures`)
-      ]);
-      const qData = await qRes.json();
-      const figData = await figRes.json();
+  const fetchJobQuestionsAndFigures = async (jobId: string, seq?: number) => {
+    const [qRes, figRes] = await Promise.all([
+      fetchParserJson(`/api/parser2/jobs/${encodeURIComponent(jobId)}/questions`, 2),
+      fetchParserJson(`/api/parser2/jobs/${encodeURIComponent(jobId)}/figures`, 2)
+    ]);
+    if (seq !== undefined && seq !== jobLoadSeqRef.current) return false;
 
-      if (qData.success && Array.isArray(qData.questions)) {
-        setQuestions(qData.questions);
+    if (!qRes.ok) {
+      setJobDetailError(qRes.error || 'Failed to load extracted questions for this test.');
+      return false;
+    }
+
+    if (qRes.data?.success && Array.isArray(qRes.data.questions)) {
+      setQuestions(qRes.data.questions);
+      setJobDetailError(null);
+    }
+    if (figRes.ok && figRes.data?.success && Array.isArray(figRes.data.figures)) {
+      setFigures(figRes.data.figures);
+    }
+    return true;
+  };
+
+  const loadSelectedJobWorkspace = async (jobId: string, opts?: { silent?: boolean }) => {
+    const seq = ++jobLoadSeqRef.current;
+    if (!opts?.silent) {
+      setIsLoadingJobData(true);
+      setJobDetailError(null);
+    }
+    try {
+      await Promise.all([
+        fetchJobDetails(jobId, seq),
+        fetchJobQuestionsAndFigures(jobId, seq)
+      ]);
+    } finally {
+      if (seq === jobLoadSeqRef.current && !opts?.silent) {
+        setIsLoadingJobData(false);
       }
-      if (figData.success && Array.isArray(figData.figures)) {
-        setFigures(figData.figures);
-      }
-    } catch (e) {
-      console.warn('Error fetching questions/figures:', e);
+    }
+  };
+
+  const handleSelectJob = (jobId: string, scrollIntoView = true) => {
+    const cachedJob = jobs.find(j => j.id === jobId) || null;
+    if (jobId !== selectedJobId) {
+      setQuestions([]);
+      setFigures([]);
+      setPages([]);
+      setLogs([]);
+      setValidationReport(null);
+      setJobDetailError(null);
+    }
+    if (cachedJob) {
+      setSelectedJob(cachedJob);
+    }
+    setSelectedJobId(jobId);
+    if (jobId === selectedJobId) {
+      loadSelectedJobWorkspace(jobId, { silent: false });
+    }
+    if (scrollIntoView) {
+      setTimeout(() => {
+        workspaceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
     }
   };
 
   useEffect(() => {
     if (!selectedJobId) return;
 
-    fetchJobDetails(selectedJobId);
-    fetchJobQuestionsAndFigures(selectedJobId);
+    const cachedJob = jobs.find(j => j.id === selectedJobId);
+    if (cachedJob && (!selectedJob || selectedJob.id !== selectedJobId)) {
+      setSelectedJob(cachedJob);
+    }
 
-    const active = isJobActiveStatus(selectedJob?.status);
+    loadSelectedJobWorkspace(selectedJobId, { silent: false });
+
+    const active = isJobActiveStatus(selectedJob?.status || cachedJob?.status);
     if (!active) return;
 
     const interval = setInterval(() => {
-      fetchJobDetails(selectedJobId);
-      fetchJobQuestionsAndFigures(selectedJobId);
+      loadSelectedJobWorkspace(selectedJobId, { silent: true });
     }, 2500);
 
     return () => clearInterval(interval);
@@ -326,6 +442,42 @@ export const Parser2Dashboard: React.FC = () => {
       }
     } catch (e: any) {
       triggerToast('Error deleting job: ' + e.message);
+    }
+  };
+
+  const handleStartBatchQueue = async (batchId: string) => {
+    try {
+      const res = await fetch(`/api/parser2/batches/${encodeURIComponent(batchId)}/start`, {
+        method: 'POST',
+        headers: getAdminRequestHeaders()
+      });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast(data.message || 'Sequential batch queue resumed.');
+        await fetchJobs();
+      } else {
+        triggerToast('Batch start failed: ' + (data.error || `HTTP ${res.status}`));
+      }
+    } catch (e: any) {
+      triggerToast('Error starting batch queue: ' + e.message);
+    }
+  };
+
+  const handleRetryFailedBatch = async (batchId: string) => {
+    try {
+      const res = await fetch(`/api/parser2/batches/${encodeURIComponent(batchId)}/retry-failed`, {
+        method: 'POST',
+        headers: getAdminRequestHeaders()
+      });
+      const data = await res.json();
+      if (data.success) {
+        triggerToast(data.message || 'Failed PDFs queued for sequential retry.');
+        await fetchJobs();
+      } else {
+        triggerToast('Batch retry failed: ' + (data.error || `HTTP ${res.status}`));
+      }
+    } catch (e: any) {
+      triggerToast('Error retrying failed batch PDFs: ' + e.message);
     }
   };
 
@@ -773,7 +925,7 @@ export const Parser2Dashboard: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={fetchJobs}
+              onClick={() => fetchJobs(true)}
               className="min-h-[42px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold transition cursor-pointer flex items-center gap-1.5"
               title="Refresh Job Queue"
             >
@@ -801,7 +953,22 @@ export const Parser2Dashboard: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setIsCreatorOpen(true)}
+              onClick={() => {
+                setCreatorInitialMode('batch');
+                setIsCreatorOpen(true);
+              }}
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black shadow-md shadow-indigo-600/25 transition cursor-pointer flex items-center gap-1.5"
+            >
+              <Files className="w-4 h-4" />
+              <span className="whitespace-nowrap">Batch Upload (2–3 PDFs)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setCreatorInitialMode('single');
+                setIsCreatorOpen(true);
+              }}
               className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-black shadow-md shadow-blue-600/30 transition cursor-pointer flex items-center gap-1.5"
             >
               <Plus className="w-4 h-4" />
@@ -820,13 +987,28 @@ export const Parser2Dashboard: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={fetchJobs}
+            onClick={() => fetchJobs(true)}
             className="min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
           >
             Retry Sync
           </button>
         </div>
       )}
+
+      {/* ================================================================= */}
+      {/* BATCH PROGRESS DASHBOARD (SEQUENTIAL MULTI-PDF QUEUE) */}
+      {/* ================================================================= */}
+      <Parser2BatchDashboard
+        jobs={jobs}
+        selectedJobId={selectedJobId}
+        focusedBatchId={focusedBatchId}
+        onSelectJob={jobId => handleSelectJob(jobId, true)}
+        onStartResumeJob={jobId => handleStartResume(jobId)}
+        onPauseJob={jobId => handlePause(jobId)}
+        onRetryJob={jobId => handleRetryFailed(jobId)}
+        onStartBatchQueue={handleStartBatchQueue}
+        onRetryFailedBatch={handleRetryFailedBatch}
+      />
 
       {/* ================================================================= */}
       {/* PERSISTENT JOB HISTORY & BACKGROUND QUEUE PANEL (NEWEST FIRST) */}
@@ -896,7 +1078,7 @@ export const Parser2Dashboard: React.FC = () => {
                 return (
                   <div
                     key={j.id}
-                    onClick={() => setSelectedJobId(j.id)}
+                    onClick={() => handleSelectJob(j.id, true)}
                     className={`p-2.5 sm:p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-1.5 ${
                       isSelected
                         ? 'bg-blue-50/60 border-blue-600 ring-1 ring-blue-600 shadow-xs'
@@ -927,8 +1109,15 @@ export const Parser2Dashboard: React.FC = () => {
                         </span>
                       </div>
 
-                      <div className="text-[10.5px] text-slate-500 truncate">
-                        PDF: {j.originalPdfFileName || j.sourceQuestionPdfName || 'questions.pdf'} · {j.subject}
+                      <div className="text-[10.5px] text-slate-500 truncate flex items-center gap-1.5">
+                        {j.batchId && j.batchOrder && j.batchTotal && (
+                          <span className="text-[9.5px] font-extrabold text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.2 rounded shrink-0 tabular-nums">
+                            Batch #{j.batchOrder}/{j.batchTotal}
+                          </span>
+                        )}
+                        <span className="truncate">
+                          PDF: {j.originalPdfFileName || j.sourceQuestionPdfName || 'questions.pdf'} · {j.subject}
+                        </span>
                       </div>
 
                       {j.currentStage && (
@@ -1027,7 +1216,22 @@ export const Parser2Dashboard: React.FC = () => {
 
       {/* Selected Job Workspace */}
       {selectedJob ? (
-        <div className="space-y-4">
+        <div ref={workspaceRef} className="space-y-4 scroll-mt-4">
+          {jobDetailError && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>{jobDetailError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => selectedJobId && loadSelectedJobWorkspace(selectedJobId, { silent: false })}
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
+              >
+                Reload Test Questions
+              </button>
+            </div>
+          )}
           {/* Active Job Stats & Control Strip */}
           <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200 shadow-xs space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1698,12 +1902,32 @@ export const Parser2Dashboard: React.FC = () => {
               </div>
 
               {filteredQuestions.length === 0 ? (
-                <div className="p-12 text-center bg-white rounded-2xl border border-slate-200">
-                  <FileText className="w-10 h-10 text-slate-300 mx-auto mb-2" />
-                  <h4 className="text-sm font-bold text-slate-700">No questions found matching filter</h4>
-                  <p className="text-xs text-slate-400 mt-1">
-                    If the job is currently processing, extracted questions will stream here live.
+                <div className="p-10 text-center bg-white rounded-2xl border border-slate-200 space-y-2.5">
+                  <FileText className="w-10 h-10 text-slate-300 mx-auto" />
+                  <h4 className="text-sm font-bold text-slate-700">
+                    {isLoadingJobData
+                      ? `Loading questions for "${selectedJob.testName}"...`
+                      : jobDetailError
+                      ? 'Could not load questions from Parser backend'
+                      : 'No questions found matching filter'}
+                  </h4>
+                  <p className="text-xs text-slate-500">
+                    {isLoadingJobData
+                      ? 'Fetching saved questions, figures, and verification report.'
+                      : jobDetailError
+                      ? jobDetailError
+                      : 'If the job is currently processing, extracted questions will stream here live.'}
                   </p>
+                  {!isLoadingJobData && (jobDetailError || (selectedJob.questionsSaved || selectedJob.totalQuestions || 0) > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => selectedJobId && loadSelectedJobWorkspace(selectedJobId, { silent: false })}
+                      className="mt-2 min-h-[38px] px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Reload Questions</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -2123,6 +2347,7 @@ export const Parser2Dashboard: React.FC = () => {
       {/* Modals */}
       {isCreatorOpen && (
         <Parser2JobCreator
+          initialMode={creatorInitialMode}
           onClose={() => setIsCreatorOpen(false)}
           onJobCreated={newJob => {
             setJobs(prev => [newJob, ...prev.filter(j => j.id !== newJob.id)]);
@@ -2134,6 +2359,26 @@ export const Parser2Dashboard: React.FC = () => {
             setLogs([]);
             setValidationReport(null);
             triggerToast(`Job "${newJob.testName}" started in background!`);
+          }}
+          onBatchCreated={(createdJobs, batchId) => {
+            const createdIds = new Set(createdJobs.map(j => j.id));
+            setJobs(prev => [...createdJobs, ...prev.filter(j => !createdIds.has(j.id))]);
+            setFocusedBatchId(batchId);
+            if (createdJobs[0]) {
+              setSelectedJob(createdJobs[0]);
+              setSelectedJobId(createdJobs[0].id);
+              setQuestions([]);
+              setFigures([]);
+              setPages([]);
+              setLogs([]);
+              setValidationReport(null);
+            }
+            triggerToast(
+              `Uploaded ${createdJobs.length} PDF${createdJobs.length === 1 ? '' : 's'} into separate jobs. Processing PDF #1 sequentially...`
+            );
+            setTimeout(() => {
+              fetchJobs();
+            }, 600);
           }}
         />
       )}

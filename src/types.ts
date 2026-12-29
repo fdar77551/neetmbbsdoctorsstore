@@ -70,9 +70,15 @@ export interface Product {
   language?: string;
   inStock?: boolean;
   isBestSeller?: boolean;
+  isActive?: boolean;
+  isPublished?: boolean;
+  isDeleted?: boolean;
+  status?: 'published' | 'draft' | 'inactive' | 'archived' | 'deleted';
+  visibility?: 'public' | 'draft' | 'private' | 'unlisted' | 'hidden';
   shippingCost?: number; // Configurable per product (0 = Free Shipping)
   isFreeShipping?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface BannerSlide {
@@ -634,6 +640,48 @@ export interface MockTestAttempt {
     Chemistry: SubjectScoreBreakdown;
     Biology: SubjectScoreBreakdown;
   };
+  isTrialAttempt?: boolean;
+  attemptType?: 'standard' | 'free_trial';
+  trialAttemptId?: string;
+}
+
+export type FreeTrialFrequency = 'every_visit' | 'once_per_session' | 'once_per_day';
+export type FreeTrialAttemptPolicy = 'unlimited' | 'once_per_user' | 'once_per_day';
+
+export interface FreeTrialConfig {
+  enabled: boolean;
+  selectedTestId: string | null;
+  promoTitle: string;
+  promoDescription: string;
+  badgeLabel: string;
+  ctaText: string;
+  bannerImageUrl: string;
+  durationOverrideMinutes?: number | null;
+  frequency: FreeTrialFrequency;
+  attemptPolicy: FreeTrialAttemptPolicy;
+  autoDisabled?: boolean;
+  warning?: string | null;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface FreeTrialAttempt {
+  id: string;
+  testId: string;
+  testTitle: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  startedAt: string;
+  submittedAt?: string;
+  status: 'in_progress' | 'submitted' | 'timed_out';
+  score?: number;
+  maxMarks?: number;
+  correctCount?: number;
+  incorrectCount?: number;
+  unansweredCount?: number;
+  accuracy?: number;
+  timeSpentSeconds?: number;
 }
 
 export interface MockTestLeaderboardEntry {

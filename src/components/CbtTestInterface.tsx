@@ -48,6 +48,9 @@ interface CbtTestInterfaceProps {
   onSubmitTest?: (finalAttempt: MockTestAttempt) => void;
   onExitTest: () => void;
   initialLanguage?: 'en' | 'hi';
+  isTrialMode?: boolean;
+  trialAttemptId?: string;
+  durationOverrideMinutes?: number | null;
 }
 
 export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
@@ -58,7 +61,10 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
   onFinishTest,
   onSubmitTest,
   onExitTest,
-  initialLanguage = 'en'
+  initialLanguage = 'en',
+  isTrialMode = false,
+  trialAttemptId,
+  durationOverrideMinutes = null
 }) => {
   const [questions, setQuestions] = useState<MockQuestion[]>(() => {
     if (passedQuestions && passedQuestions.length > 0) return passedQuestions;
@@ -213,26 +219,34 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
     return () => clearTimeout(t);
   }, [autoReturnSeconds, onExitTest]);
 
-  const testDuration = test.durationMinutes && test.durationMinutes > 0 ? test.durationMinutes : 180;
+  const testDuration = durationOverrideMinutes && durationOverrideMinutes > 0
+    ? durationOverrideMinutes
+    : test.durationMinutes && test.durationMinutes > 0
+      ? test.durationMinutes
+      : 180;
   const totalDurationSeconds = testDuration * 60;
 
   const initialAttempt = useMemo(() => {
     if (passedAttempt) return passedAttempt;
-    const existing = getMockTestAttempt(test.id, userProfile?.uid, userProfile?.email);
-    if (existing && existing.status === 'in_progress') {
-      const existingStartedAt = new Date(existing.startedAt).getTime();
-      const existingElapsed = Math.floor((Date.now() - existingStartedAt) / 1000);
-      // If the old attempt was started so long ago that its duration is already over,
-      // start fresh so student never gets immediately auto-submitted!
-      if (existingElapsed < totalDurationSeconds - 30) {
-        return existing;
+    if (!isTrialMode) {
+      const existing = getMockTestAttempt(test.id, userProfile?.uid, userProfile?.email);
+      if (existing && existing.status === 'in_progress') {
+        const existingStartedAt = new Date(existing.startedAt).getTime();
+        const existingElapsed = Math.floor((Date.now() - existingStartedAt) / 1000);
+        // If the old attempt was started so long ago that its duration is already over,
+        // start fresh so student never gets immediately auto-submitted!
+        if (existingElapsed < totalDurationSeconds - 30) {
+          return existing;
+        }
       }
     }
     return {
-      id: `attempt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: isTrialMode && trialAttemptId
+        ? trialAttemptId
+        : `attempt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       testId: test.id,
       testTitle: test.title,
-      userId: userProfile?.uid || 'guest-user',
+      userId: userProfile?.uid || (isTrialMode ? 'guest-trial-user' : 'guest-user'),
       userEmail: userProfile?.email || 'aspirant@student.neet',
       userName: userProfile?.displayName || userProfile?.name || 'Aspirant',
       startedAt: new Date().toISOString(),
@@ -240,9 +254,16 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
       answers: {},
       markedForReview: [],
       visited: [1],
-      timeSpentSeconds: 0
+      timeSpentSeconds: 0,
+      ...(isTrialMode
+        ? {
+            isTrialAttempt: true,
+            attemptType: 'free_trial' as const,
+            trialAttemptId: trialAttemptId || undefined
+          }
+        : {})
     };
-  }, [passedAttempt, test, userProfile, totalDurationSeconds]);
+  }, [passedAttempt, test, userProfile, totalDurationSeconds, isTrialMode, trialAttemptId]);
 
   const [currentQIndex, setCurrentQIndex] = useState(0);
   const [currentLanguage, setCurrentLanguage] = useState<'en' | 'hi'>(initialLanguage);
@@ -345,9 +366,18 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
       answers: currentAnswers,
       markedForReview: currentMarked,
       visited: currentVisited,
-      timeSpentSeconds: elapsed
+      timeSpentSeconds: elapsed,
+      ...(isTrialMode
+        ? {
+            isTrialAttempt: true,
+            attemptType: 'free_trial' as const,
+            trialAttemptId: trialAttemptId || initialAttempt.id
+          }
+        : {})
     };
-    saveStoredMockAttempt(updatedAttempt);
+    if (!isTrialMode) {
+      saveStoredMockAttempt(updatedAttempt);
+    }
   };
 
   // Option selection
@@ -458,10 +488,19 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
       incorrectCount,
       unansweredCount,
       accuracy,
-      subjectScores: subjectBreakdown
+      subjectScores: subjectBreakdown,
+      ...(isTrialMode
+        ? {
+            isTrialAttempt: true,
+            attemptType: 'free_trial' as const,
+            trialAttemptId: trialAttemptId || initialAttempt.id
+          }
+        : {})
     };
 
-    saveStoredMockAttempt(finalAttempt);
+    if (!isTrialMode) {
+      saveStoredMockAttempt(finalAttempt);
+    }
     const handler = onFinishTest || onSubmitTest;
     if (handler) {
       handler(finalAttempt);
@@ -590,6 +629,11 @@ export const CbtTestInterface: React.FC<CbtTestInterfaceProps> = ({
             <span className="text-xs sm:text-sm font-black text-amber-400 bg-amber-400/10 px-2.5 py-0.5 rounded-lg border border-amber-400/30 uppercase tracking-wider font-['Outfit',sans-serif]">
               {test.testNumber || 'NEET CBT'}
             </span>
+            {isTrialMode && (
+              <span className="text-[10px] font-black text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-md border border-emerald-400/40 uppercase tracking-wider shrink-0">
+                Free Trial
+              </span>
+            )}
             <h1 className="text-xs sm:text-sm font-bold text-white truncate max-w-[140px] sm:max-w-xs md:max-w-md">
               {test.title}
             </h1>

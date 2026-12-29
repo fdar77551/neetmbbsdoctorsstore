@@ -16,7 +16,7 @@ import {
   Download
 } from 'lucide-react';
 import { Product, MockTest, UserProfile } from '../types';
-import { resolveImageUrl } from '../lib/storage';
+import { resolveImageUrl, isProductPubliclyVisible } from '../lib/storage';
 import { downloadNotesPdf } from '../lib/pdfDownloader';
 
 // =========================================================================
@@ -270,7 +270,7 @@ export const PopularPhysicalBooksSection: React.FC<PopularPhysicalBooksProps> = 
 }) => {
   // If admin has selected specific books, use them; otherwise, default to first 3-4 physical books
   const books = React.useMemo(() => {
-    const allBooks = products.filter(p => p.type === 'book');
+    const allBooks = products.filter(p => isProductPubliclyVisible(p) && p.type === 'book');
     if (popularBookIds && popularBookIds.length > 0) {
       const selected = allBooks.filter(b => popularBookIds.includes(b.id));
       if (selected.length > 0) return selected;
@@ -388,7 +388,7 @@ export const DigitalStudyMaterialSection: React.FC<DigitalStudyMaterialProps> = 
 }) => {
   // If admin has selected specific PDFs, use them; otherwise, default to first 4 non-pass PDFs
   const pdfs = React.useMemo(() => {
-    const allPdfs = products.filter(p => p.type === 'pdf' && !p.id.startsWith('pass-'));
+    const allPdfs = products.filter(p => isProductPubliclyVisible(p) && p.type === 'pdf' && !p.id.startsWith('pass-'));
     if (featuredPdfIds && featuredPdfIds.length > 0) {
       const selected = allPdfs.filter(p => featuredPdfIds.includes(p.id));
       if (selected.length > 0) return selected;

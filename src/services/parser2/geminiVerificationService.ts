@@ -20,6 +20,7 @@ export interface GeminiCallOptions {
   maxRetries?: number;
   signal?: AbortSignal;
   onRetry?: (notice: RetryNotice) => void;
+  onHeartbeat?: (stage?: string) => void;
   label?: string;
 }
 
@@ -207,7 +208,7 @@ export class GeminiVerificationService {
       this.ai = new GoogleGenAI({
         apiKey: key,
         httpOptions: {
-          timeout: 60000,
+          timeout: 100000,
           headers: {
             'User-Agent': 'aistudio-build'
           }
@@ -223,12 +224,15 @@ export class GeminiVerificationService {
 
   private resolveModelCandidates(preferredModel?: string, allowModelFallback: boolean = true): string[] {
     const raw = (preferredModel || this.defaultModel).trim();
-    const normalized = raw === 'gemini-3.8-flash' ? 'gemini-4-hydrogen' : raw;
+    const normalized =
+      raw === 'gemini-3.8-flash' || raw === 'gemini-2.5-flash' || raw === 'gemini-flash-latest'
+        ? 'gemini-4-hydrogen'
+        : raw;
     if (!allowModelFallback) {
       return [normalized || this.defaultModel];
     }
     const baseCandidates = Array.from(
-      new Set([normalized, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'].filter(Boolean))
+      new Set([normalized, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'].filter(Boolean))
     );
     const now = Date.now();
     const healthy = baseCandidates.filter(m => (this.modelCooldownUntil.get(m) || 0) <= now);
@@ -334,6 +338,7 @@ export class GeminiVerificationService {
     label?: string;
     metaKey?: string;
     onRetry?: (notice: RetryNotice) => void;
+    onHeartbeat?: (stage?: string) => void;
     executeAttempt: (model: string, attemptIdx: number, abortSignal: AbortSignal) => Promise<T>;
   }): Promise<{ value: T; meta: GeminiExecutionMeta }> {
     const normalizedPreferred = ((params.preferredModel || this.defaultModel).trim() === 'gemini-3.8-flash'
@@ -349,10 +354,11 @@ export class GeminiVerificationService {
         throw new Error(`${params.label || 'Gemini request'} aborted`);
       }
       const model = models[i];
+      params.onHeartbeat?.(`${params.label || 'Gemini Vision'} [${model}]`);
       const attemptTimeout =
         model === 'gemini-4-hydrogen' && i === 0
-          ? Math.min(Math.max(params.timeoutMs, 35000), 48000)
-          : Math.max(params.timeoutMs, 40000);
+          ? Math.min(Math.max(params.timeoutMs, 65000), 85000)
+          : Math.max(params.timeoutMs, 55000);
       const tStart = Date.now();
 
       try {
@@ -364,6 +370,7 @@ export class GeminiVerificationService {
         const result = await apiRateLimiter.schedule(
           'gemini',
           async () => {
+            params.onHeartbeat?.(`${params.label || 'Gemini Vision'} [${model}]`);
             const controller = new AbortController();
             const onExternalAbort = () => controller.abort(new Error('Job paused or aborted'));
             if (params.signal) {
@@ -566,17 +573,18 @@ ${(ocrMarkdown || '').slice(0, 8000)}
 """`;
 
     try {
-      const primaryPayload = await this.preparePageImagePayload(pageImageBuffer, 1550, 84);
+      const primaryPayload = await this.preparePageImagePayload(pageImageBuffer, 1280, 80);
       let compactPayload: { data: string; mimeType: string } | null = null;
 
       const { value: rawResults, meta } = await this.runWithDeadlineAndFallback({
         ai,
         preferredModel: modelName,
-        timeoutMs: 32000,
+        timeoutMs: 75000,
         allowModelFallback: callOptions?.allowModelFallback,
         maxRetries: callOptions?.maxRetries,
         signal: callOptions?.signal,
         onRetry: callOptions?.onRetry,
+        onHeartbeat: callOptions?.onHeartbeat,
         label: callOptions?.label || `Page ${pageNumber} full-page extraction`,
         metaKey: `page-${pageNumber}`,
         executeAttempt: async (currentModel, attemptIdx, abortSignal) => {
@@ -856,11 +864,12 @@ ${(ocrMarkdown || '').slice(0, 3500)}
         const { value, meta } = await this.runWithDeadlineAndFallback({
           ai,
           preferredModel: compactOnly ? 'gemini-3.1-flash-lite' : modelName,
-          timeoutMs: 38000,
+          timeoutMs: 65000,
           allowModelFallback: callOptions?.allowModelFallback,
           maxRetries: callOptions?.maxRetries,
           signal: callOptions?.signal,
           onRetry: callOptions?.onRetry,
+          onHeartbeat: callOptions?.onHeartbeat,
           label: `Page ${pageNumber} ${side} column`,
           metaKey: `page-${pageNumber}`,
           executeAttempt: async (currentModel, attemptIdx, abortSignal) => {
@@ -969,10 +978,18 @@ ${(ocrMarkdown || '').slice(0, 3500)}
       let leftRaw: GeminiVerificationResult[] = [];
       let rightRaw: GeminiVerificationResult[] = [];
 
+      if (callOptions?.signal?.aborted) {
+        throw new Error(`Page ${pageNumber} two-column extraction aborted`);
+      }
+
       try {
+        callOptions?.onHeartbeat?.(`Extracting Page ${pageNumber} LEFT column`);
         const res = await extractCol(leftBuf, 'LEFT', prevPageLastQuestionNumber, false, prevPageTailNote?.tailText);
         leftRaw = res.items;
       } catch (err) {
+        if (callOptions?.signal?.aborted) {
+          throw err;
+        }
         leftErr = err;
         const cat = classifyApiError(err);
         if (cat === 'rate_limit' || cat === 'quota_exhausted' || cat === 'permanent') {
@@ -984,11 +1001,19 @@ ${(ocrMarkdown || '').slice(0, 3500)}
         console.log(`[GeminiVerification] Page ${pageNumber} LEFT column transient notice (${this.summarizeGeminiError(err)}).`);
       }
 
+      if (callOptions?.signal?.aborted) {
+        throw new Error(`Page ${pageNumber} two-column extraction aborted`);
+      }
+
       const leftMaxQ = leftRaw.reduce((max, item) => Math.max(max, Number(item?.questionNumber) || 0), prevPageLastQuestionNumber || 0);
       try {
+        callOptions?.onHeartbeat?.(`Extracting Page ${pageNumber} RIGHT column`);
         const res = await extractCol(rightBuf, 'RIGHT', leftMaxQ > 0 ? leftMaxQ : undefined, false);
         rightRaw = res.items;
       } catch (err) {
+        if (callOptions?.signal?.aborted) {
+          throw err;
+        }
         rightErr = err;
         const cat = classifyApiError(err);
         if ((cat === 'rate_limit' || cat === 'quota_exhausted') && leftRaw.length === 0) {
@@ -1075,6 +1100,10 @@ ${(ocrMarkdown || '').slice(0, 3500)}
 
       return Array.from(byQ.values()).sort((a, b) => a.questionNumber - b.questionNumber);
     } catch (err: any) {
+      if (callOptions?.signal?.aborted) {
+        console.info(`[GeminiVerification] Two-column split pass cancelled on Page ${pageNumber} (job paused or aborted).`);
+        throw err;
+      }
       console.error(`[GeminiVerification] Two-column split pass error on Page ${pageNumber}:`, this.summarizeGeminiError(err));
       throw err;
     }

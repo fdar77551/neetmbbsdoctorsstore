@@ -94,10 +94,13 @@ import {
   saveStoredProducts,
   getUserNeetPasses,
   activateNeetPass,
-  saveUserNeetPasses
+  saveUserNeetPasses,
+  refreshProductsFromDatabase,
+  isProductPubliclyVisible
 } from '../lib/storage';
 import { NEET_PASS_TIERS, NEET_SUBJECTS, NEET_MATERIAL_CATEGORIES, calculatePassExpiry } from '../lib/neetPassData';
 import { resolveImageUrl } from '../lib/storage';
+import { getAdminRequestHeaders } from '../lib/firebase';
 import {
   SiteErrorReport,
   getStoredErrorReports,
@@ -113,6 +116,7 @@ import { AdminCouponManager } from './AdminCouponManager';
 import { AdminReviewManager } from './AdminReviewManager';
 import { AdminDeleteConfirmModal } from './AdminDeleteConfirmModal';
 import { AdminTestCategoriesManager } from './AdminTestCategoriesManager';
+import { AdminFreeTrialManager } from './AdminFreeTrialManager';
 import { FULL_FIRESTORE_RULES, FULL_REALTIME_DATABASE_RULES } from '../lib/firebaseRulesContent';
 import { getStoredMockTests, saveStoredMockTests, saveStoredMockQuestions } from '../lib/mockTestData';
 import { Parser2Dashboard } from './parser2/Parser2Dashboard';
@@ -134,7 +138,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onOpenPdfReader,
   adminEmail
 }) => {
-  const [adminTab, setAdminTab] = useState<'products' | 'mock-tests' | 'test-categories' | 'parser-2' | 'banners' | 'orders' | 'order-search' | 'support' | 'users' | 'store-settings' | 'storage' | 'neet-passes' | 'full-course' | 'coupons' | 'reviews'>('products');
+  const [adminTab, setAdminTab] = useState<'products' | 'mock-tests' | 'test-categories' | 'free-trial' | 'parser-2' | 'banners' | 'orders' | 'order-search' | 'support' | 'users' | 'store-settings' | 'storage' | 'neet-passes' | 'full-course' | 'coupons' | 'reviews'>('products');
   const [orderSubTab, setOrderSubTab] = useState<OrderStatus>('new');
   
   // Store & Support Configuration State
@@ -379,10 +383,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleSavePassMaterial = (e: React.FormEvent) => {
+  const handleSavePassMaterial = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!passUploadTitle.trim()) {
-      alert('Please enter a title for the study material');
+      setPassMaterialFeedback('Error: Please enter a title for the study material.');
       return;
     }
 
@@ -437,8 +441,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       createdAt: new Date().toISOString()
     };
 
-    addProduct(newMaterial);
-    setPassMaterialFeedback(`✓ Successfully published "${newMaterial.title}" to ${
+    const result = await addProduct(newMaterial);
+    if (!result.success) {
+      setPassMaterialFeedback(`Error: Could not save "${newMaterial.title}" — ${result.error || 'Database write failed'}`);
+      return;
+    }
+
+    setPassMaterialFeedback(`✓ Saved "${newMaterial.title}" to DB (${result.totalCount ?? cleanProducts.length + 1} total products) — ${
       passUploadTarget === 'free' ? '🎁 Free Resources' :
       passUploadTarget === 'pcb' ? '🏆 Complete PCB Pass' :
       passUploadTarget === 'biology' ? '🌿 Biology Pass' :
@@ -456,7 +465,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setTimeout(() => setPassMaterialFeedback(null), 5000);
   };
 
-  const handleChangeMaterialPassTier = (product: Product, newTier: 'biology' | 'chemistry' | 'physics' | 'pcb' | 'free' | 'none') => {
+  const handleChangeMaterialPassTier = async (product: Product, newTier: 'biology' | 'chemistry' | 'physics' | 'pcb' | 'free' | 'none') => {
     const isFree = newTier === 'free';
     const updated: Product = {
       ...product,
@@ -465,7 +474,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       includedInPass: !isFree,
       price: isFree ? 0 : (product.price || 149)
     };
-    updateProduct(updated);
+    const result = await updateProduct(updated);
+    if (!result.success) {
+      setPassMaterialFeedback(`Error updating pass tier: ${result.error || 'Database update failed'}`);
+      setTimeout(() => setPassMaterialFeedback(null), 6000);
+    } else {
+      setPassMaterialFeedback(`✓ Updated "${product.title}" tier in database.`);
+      setTimeout(() => setPassMaterialFeedback(null), 4000);
+    }
   };
 
   // Batch Multi-Order Invoice Selection State
@@ -476,6 +492,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Cloud Sync State
   const [isCloudSyncing, setIsCloudSyncing] = useState(false);
   const [cloudSyncFeedback, setCloudSyncFeedback] = useState<string | null>(null);
+  const [productSyncFeedback, setProductSyncFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
+  const [isRefreshingProducts, setIsRefreshingProducts] = useState(false);
 
   // Ref for auto-scrolling to edit form
   const productFormRef = useRef<HTMLFormElement>(null);
@@ -925,7 +944,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsSyncingD1(true);
     setCfTestOutput(null);
     try {
-      const res = await fetch('/api/cloudflare/d1/sync-products', { method: 'POST' });
+      const res = await fetch('/api/cloudflare/d1/sync-products', {
+        method: 'POST',
+        headers: getAdminRequestHeaders()
+      });
       const data = await res.json();
       if (data.success) {
         setCfTestOutput({
@@ -952,7 +974,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setIsTestingD1(true);
     setCfTestOutput(null);
     try {
-      const res = await fetch('/api/cloudflare/d1/test');
+      const res = await fetch('/api/cloudflare/d1/test', {
+        headers: getAdminRequestHeaders()
+      });
       const data = await res.json();
       if (data.success) {
         setCfTestOutput({
@@ -1218,11 +1242,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleRefreshProductsFromDb = async () => {
+    setIsRefreshingProducts(true);
+    setProductSyncFeedback(null);
+    try {
+      const res = await refreshProductsFromDatabase('all');
+      if (res.success) {
+        const pubCount = res.products.filter(isProductPubliclyVisible).length;
+        setProductSyncFeedback({
+          type: 'success',
+          message: `Synced from database: ${res.totalCount} total (${pubCount} public).`
+        });
+      } else {
+        setProductSyncFeedback({
+          type: 'error',
+          message: res.error || 'Failed to refresh products from database.'
+        });
+      }
+    } catch (err: any) {
+      setProductSyncFeedback({
+        type: 'error',
+        message: err?.message || 'Network error refreshing products from database.'
+      });
+    } finally {
+      setIsRefreshingProducts(false);
+    }
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
 
     if (!title.trim()) {
-      alert('Please provide product title');
+      setProductSyncFeedback({ type: 'error', message: 'Please provide a product title.' });
       return;
     }
 
@@ -1231,9 +1282,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       .map(f => f.trim())
       .filter(Boolean);
 
+    const existingProduct = editingProductId ? cleanProducts.find(p => p.id === editingProductId) : undefined;
     const productPayload: Product = {
       id: editingProductId || `${type}-${Date.now()}`,
-      title,
+      title: title.trim(),
       author: author || 'NEET MBBS Doctors Board',
       type,
       category,
@@ -1259,36 +1311,59 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       pages: Number(pages) || 300,
       edition: '2026 Latest Edition',
       language: 'English',
-      inStock: true,
-      createdAt: new Date().toISOString()
+      inStock: existingProduct?.inStock !== false,
+      isActive: existingProduct?.isActive !== false,
+      isPublished: existingProduct?.isPublished !== false,
+      status: existingProduct?.status || 'published',
+      createdAt: existingProduct?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString()
     };
 
-    if (editingProductId) {
-      updateProduct(productPayload);
-    } else {
-      addProduct(productPayload);
-    }
+    setIsSavingProduct(true);
+    setProductSyncFeedback(null);
+    try {
+      const result = editingProductId
+        ? await updateProduct(productPayload)
+        : await addProduct(productPayload);
 
-    // Reset Form
-    setIsAddingProduct(false);
-    setEditingProductId(null);
-    setTitle('');
-    setAuthor('');
-    setCoverImage('');
-    setSampleImages([]);
-    setPdfUrl('');
-    setDescription('');
-    setFeatures('');
-    setSubject('Biology');
-    setMaterialType('Notes');
-    setIsFreeResource(false);
-    setIncludedInPass(true);
-    setShippingCost(0);
-    setIsFreeShipping(true);
-    setRating(4.8);
-    setReviewsCount(850);
-    setUploadSuccess('');
-    setSampleUploadSuccess('');
+      if (!result.success) {
+        setProductSyncFeedback({
+          type: 'error',
+          message: `Failed to save product: ${result.error || 'Database did not confirm the save.'}`
+        });
+        return;
+      }
+
+      setProductSyncFeedback({
+        type: 'success',
+        message: editingProductId
+          ? `Updated "${productPayload.title}" in database (${result.totalCount ?? cleanProducts.length} total, ${result.publicCount ?? cleanProducts.filter(isProductPubliclyVisible).length} public).`
+          : `Published "${productPayload.title}" to database (${result.totalCount ?? cleanProducts.length + 1} total, ${result.publicCount ?? cleanProducts.filter(isProductPubliclyVisible).length + 1} public).`
+      });
+
+      // Reset Form only after verified DB success
+      setIsAddingProduct(false);
+      setEditingProductId(null);
+      setTitle('');
+      setAuthor('');
+      setCoverImage('');
+      setSampleImages([]);
+      setPdfUrl('');
+      setDescription('');
+      setFeatures('');
+      setSubject('Biology');
+      setMaterialType('Notes');
+      setIsFreeResource(false);
+      setIncludedInPass(true);
+      setShippingCost(0);
+      setIsFreeShipping(true);
+      setRating(4.8);
+      setReviewsCount(850);
+      setUploadSuccess('');
+      setSampleUploadSuccess('');
+    } finally {
+      setIsSavingProduct(false);
+    }
   };
 
   const handleSaveBanner = (e?: React.FormEvent) => {
@@ -1421,9 +1496,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
     setIsDeleting(true);
+    let keepModalOpen = false;
     try {
       if (deleteTarget.type === 'product') {
-        deleteProduct(deleteTarget.id);
+        const result = await deleteProduct(deleteTarget.id);
+        if (!result.success) {
+          keepModalOpen = true;
+          const errMsg = `Failed to delete "${deleteTarget.title}": ${result.error || 'Database did not confirm deletion.'}`;
+          setProductSyncFeedback({ type: 'error', message: errMsg });
+          setPassMaterialFeedback(`Error: ${errMsg}`);
+          return;
+        }
+        const r2Info = (result.deletedR2Keys && result.deletedR2Keys.length > 0)
+          ? `, removed ${result.deletedR2Keys.length} unused R2 file(s)`
+          : '';
+        setProductSyncFeedback({
+          type: 'success',
+          message: `Permanently deleted "${deleteTarget.title}" from database${r2Info}. Remaining: ${result.totalCount ?? Math.max(0, cleanProducts.length - 1)} total, ${result.publicCount ?? cleanProducts.filter(isProductPubliclyVisible).length} public.`
+        });
       } else if (deleteTarget.type === 'banner') {
         deleteBanner(deleteTarget.id);
       } else if (deleteTarget.type === 'support') {
@@ -1435,11 +1525,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         deleteMultipleOrders(selectedOrderIds);
         setSelectedOrderIds([]);
       }
-    } catch (err) {
+    } catch (err: any) {
+      keepModalOpen = true;
       console.error('Delete execution error:', err);
+      if (deleteTarget.type === 'product') {
+        setProductSyncFeedback({
+          type: 'error',
+          message: `Failed to delete "${deleteTarget.title}": ${err?.message || 'Unexpected error.'}`
+        });
+      }
     } finally {
       setIsDeleting(false);
-      setDeleteTarget(null);
+      if (!keepModalOpen) {
+        setDeleteTarget(null);
+      }
     }
   };
 
@@ -2125,6 +2224,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           🗂 Categories
         </button>
         <button
+          onClick={() => setAdminTab('free-trial')}
+          className={`px-3 min-h-[40px] rounded-lg text-center whitespace-nowrap shrink-0 transition cursor-pointer ${
+            adminTab === 'free-trial' ? 'bg-gradient-to-r from-orange-500 to-pink-600 text-white shadow-2xs font-black' : 'text-slate-600 hover:text-orange-600 hover:bg-orange-50/50'
+          }`}
+          title="Free Trial Test Popup Settings & Production Database Audit"
+        >
+          🎁 Free Trial
+        </button>
+        <button
           onClick={() => setAdminTab('parser-2')}
           className={`px-3 min-h-[40px] rounded-lg text-center whitespace-nowrap shrink-0 transition cursor-pointer ${
             adminTab === 'parser-2' ? 'bg-gradient-to-r from-blue-700 via-indigo-700 to-slate-900 text-white shadow-2xs font-black' : 'text-slate-600 hover:text-indigo-600 hover:bg-indigo-50/50'
@@ -2275,6 +2383,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         </div>
       )}
 
+      {/* ================= FREE TRIAL POPUP & DB AUDIT ================= */}
+      {adminTab === 'free-trial' && (
+        <div className="space-y-3">
+          <AdminFreeTrialManager />
+        </div>
+      )}
+
       {/* ================= NCERTify AI PARSER 2.0 (INDEPENDENT ENGINE) ================= */}
       {adminTab === 'parser-2' && (
         <div className="space-y-3">
@@ -2309,25 +2424,71 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {/* ================= 1. PRODUCTS SECTION ================= */}
       {adminTab === 'products' && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <h3 className="text-xs font-black text-slate-900 flex items-center gap-1.5">
               <span className="w-1.5 h-4 bg-blue-600 rounded-full" />
-              <span>Store Products ({products.length})</span>
+              <span>Store Products ({cleanProducts.length})</span>
+              {cleanProducts.filter(isProductPubliclyVisible).length !== cleanProducts.length && (
+                <span className="text-[10px] font-bold text-slate-500">
+                  ({cleanProducts.filter(isProductPubliclyVisible).length} public)
+                </span>
+              )}
             </h3>
-            <button
-              id="admin-add-product-btn"
-              onClick={() => {
-                setEditingProductId(null);
-                setTitle('');
-                setCoverImage('');
-                setIsAddingProduct(!isAddingProduct);
-              }}
-              className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 shadow-xs transition cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>{isAddingProduct ? 'Cancel' : 'Add Product'}</span>
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                id="admin-refresh-products-btn"
+                onClick={handleRefreshProductsFromDb}
+                disabled={isRefreshingProducts}
+                className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                title="Refresh product list directly from database"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingProducts ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{isRefreshingProducts ? 'Syncing...' : 'Refresh DB'}</span>
+              </button>
+              <button
+                id="admin-add-product-btn"
+                onClick={() => {
+                  setEditingProductId(null);
+                  setTitle('');
+                  setCoverImage('');
+                  setProductSyncFeedback(null);
+                  setIsAddingProduct(!isAddingProduct);
+                }}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-lg flex items-center gap-1 shadow-xs transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{isAddingProduct ? 'Cancel' : 'Add Product'}</span>
+              </button>
+            </div>
           </div>
+
+          {productSyncFeedback && (
+            <div
+              className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-start justify-between gap-2 ${
+                productSyncFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {productSyncFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                )}
+                <span>{productSyncFeedback.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setProductSyncFeedback(null)}
+                className="text-current opacity-60 hover:opacity-100 cursor-pointer shrink-0"
+                aria-label="Dismiss message"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Add / Edit Form with Easy Scrolling */}
           {isAddingProduct && (
@@ -2928,10 +3089,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="flex-2 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-black text-xs rounded-xl shadow-md shadow-blue-500/20 transition cursor-pointer flex items-center justify-center gap-1.5"
+                  disabled={isSavingProduct}
+                  className="flex-2 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-black text-xs rounded-xl shadow-md shadow-blue-500/20 transition cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  <Save className="w-4 h-4" />
-                  <span>{editingProductId ? 'Save Product Changes' : 'Publish Product to Store'}</span>
+                  {isSavingProduct ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  <span>
+                    {isSavingProduct
+                      ? 'Saving to Database...'
+                      : editingProductId
+                      ? 'Save Product Changes'
+                      : 'Publish Product to Store'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -6934,12 +7102,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           {/* Delete Item */}
                           <button
                             type="button"
-                            onClick={() => {
-                              if (confirm(`Are you sure you want to remove "${product.title}" from the digital library?`)) {
-                                deleteProduct(product.id);
-                              }
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 transition rounded-lg"
+                            onClick={() => handleDeleteProduct(product.id, product.title)}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 transition rounded-lg cursor-pointer"
                             title="Delete Study Material"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -7161,7 +7325,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           }
           itemName={deleteTarget.title || 'Selected item'}
           itemType={deleteTarget.type}
-          warningText="⚠️ This will permanently remove this record from local storage, Firebase Realtime Database, and server records. This action cannot be undone."
+          warningText={
+            deleteTarget.type === 'product'
+              ? '⚠️ This will permanently remove this product from the production database (D1/backend), mirror records, and delete its unreferenced R2 files. Shared R2 files are kept safe. This action cannot be undone.'
+              : '⚠️ This will permanently remove this record from local storage, Firebase Realtime Database, and server records. This action cannot be undone.'
+          }
           isDeleting={isDeleting}
           onConfirm={handleConfirmDelete}
           onCancel={() => setDeleteTarget(null)}

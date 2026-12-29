@@ -54,6 +54,7 @@ import {
 import { formatScientificMathAndPowers, cleanForFirebase, FIREBASE_RTDB_BASE } from '../../lib/mockTestData';
 import {
   Parser2AnswerKeyEntry,
+  Parser2BatchSummary,
   Parser2CropType,
   Parser2Figure,
   Parser2ImageAttachment,
@@ -74,6 +75,86 @@ function requireAdminIfIdentified(req: express.Request, res: express.Response): 
     return false;
   }
   return true;
+}
+
+const MAX_BATCH_PDFS = 3;
+
+function isValidPdfBuffer(buffer?: Buffer): boolean {
+  if (!buffer || buffer.length < 8) return false;
+  const head = buffer.subarray(0, Math.min(buffer.length, 1024)).toString('ascii');
+  return head.includes('%PDF-');
+}
+
+function sanitizeBatchId(raw: unknown): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  return s.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || undefined;
+}
+
+function buildBatchSummaries(allJobs: Parser2Job[]): Parser2BatchSummary[] {
+  const grouped = new Map<string, Parser2Job[]>();
+  for (const job of allJobs) {
+    if (!job.batchId) continue;
+    const list = grouped.get(job.batchId) || [];
+    list.push(job);
+    grouped.set(job.batchId, list);
+  }
+
+  const summaries: Parser2BatchSummary[] = [];
+  for (const [batchId, batchJobs] of grouped.entries()) {
+    const ordered = [...batchJobs].sort((a, b) => {
+      const diff = (a.batchOrder ?? 999) - (b.batchOrder ?? 999);
+      if (diff !== 0) return diff;
+      return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+    });
+
+    const completedCount = ordered.filter(
+      j => j.status === 'completed' || j.status === 'review_required' || j.status === 'published'
+    ).length;
+    const queuedCount = ordered.filter(j => j.status === 'queued' || j.status === 'uploaded').length;
+    const failedCount = ordered.filter(
+      j => j.status === 'failed' || j.status === 'stalled' || j.status === 'dead_letter'
+    ).length;
+    const pausedCount = ordered.filter(j => j.status === 'paused').length;
+    const processingCount = ordered.filter(
+      j => ACTIVE_PARSER_JOB_STATUSES.has(j.status) && j.status !== 'queued' && j.status !== 'uploaded'
+    ).length;
+
+    const totalPages = ordered.reduce((sum, j) => sum + (Number(j.totalPages) || 0), 0);
+    const completedPages = ordered.reduce((sum, j) => sum + (Number(j.completedPages) || 0), 0);
+    const totalQuestionsSaved = ordered.reduce(
+      (sum, j) => sum + (Number(j.questionsSaved) || Number(j.totalQuestions) || 0),
+      0
+    );
+
+    const first = ordered[0];
+    const batchCreatedAt =
+      first?.batchCreatedAt ||
+      ordered.reduce(
+        (earliest, j) =>
+          !earliest || new Date(j.createdAt).getTime() < new Date(earliest).getTime() ? j.createdAt : earliest,
+        ''
+      ) ||
+      new Date().toISOString();
+
+    summaries.push({
+      batchId,
+      batchName: first?.batchName || `Batch (${ordered.length} PDFs)`,
+      createdAt: batchCreatedAt,
+      totalJobs: ordered.length,
+      completedJobs: completedCount,
+      processingJobs: processingCount,
+      queuedJobs: queuedCount,
+      failedJobs: failedCount,
+      pausedJobs: pausedCount,
+      totalPages,
+      completedPages,
+      totalQuestions: totalQuestionsSaved,
+      jobs: ordered
+    });
+  }
+
+  return summaries.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 }
 
 function resolveExpectedQuestionsForAudit(job: Parser2Job): {
@@ -291,6 +372,12 @@ parser2Router.post(
       if (!questionFile) {
         return res.status(400).json({ success: false, error: 'Question PDF file is required.' });
       }
+      if (!isValidPdfBuffer(questionFile.buffer)) {
+        return res.status(400).json({
+          success: false,
+          error: `Uploaded file "${questionFile.originalname || 'file'}" is not a valid PDF document.`
+        });
+      }
 
       const currentSettings = await getParser2Settings();
       const {
@@ -306,7 +393,13 @@ parser2Router.post(
         allowProviderFallback,
         fallbackProvider,
         autoScanAnswerKey,
-        answerKeyText = ''
+        answerKeyText = '',
+        batchId: rawBatchId,
+        batchName: rawBatchName,
+        batchOrder: rawBatchOrder,
+        batchTotal: rawBatchTotal,
+        batchCreatedAt: rawBatchCreatedAt,
+        deferStart
       } = req.body;
 
       const parsedManualExpected =
@@ -318,10 +411,24 @@ parser2Router.post(
           ? parsedManualExpected
           : undefined;
 
+      const cleanBatchId = sanitizeBatchId(rawBatchId);
+      const parsedBatchOrder = rawBatchOrder !== undefined ? parseInt(String(rawBatchOrder), 10) : NaN;
+      const parsedBatchTotal = rawBatchTotal !== undefined ? parseInt(String(rawBatchTotal), 10) : NaN;
+      const validBatchOrder =
+        cleanBatchId && !isNaN(parsedBatchOrder) && parsedBatchOrder >= 1 && parsedBatchOrder <= MAX_BATCH_PDFS
+          ? parsedBatchOrder
+          : undefined;
+      const validBatchTotal =
+        cleanBatchId && !isNaN(parsedBatchTotal) && parsedBatchTotal >= 1 && parsedBatchTotal <= MAX_BATCH_PDFS
+          ? parsedBatchTotal
+          : undefined;
+      const shouldDeferStart = deferStart === 'true' || deferStart === true;
+
       const jobId = `job-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
       const now = new Date().toISOString();
+      const detectedPageCount = await jobQueueService.countPdfPages(questionFile.buffer);
 
-      // Save Question PDF to R2/local storage
+      // Save Question PDF to R2/local storage (always isolated under this jobId namespace)
       const qUpload = await uploadParser2Asset(
         jobId,
         'source',
@@ -338,7 +445,7 @@ parser2Router.post(
         fileSize: questionFile.size,
         storageKey: qUpload.storageKey,
         mimeType: questionFile.mimetype || 'application/pdf',
-        pageCount: 0,
+        pageCount: detectedPageCount,
         uploadedAt: now
       };
       await saveParser2SourceFile(qSource);
@@ -453,8 +560,8 @@ parser2Router.post(
         fallbackProvider: (fallbackProvider as any) || currentSettings.fallbackProvider || 'gemini',
         autoScanAnswerKey: resolvedAutoScanAnswerKey,
         status: 'queued',
-        currentStage: 'Queued for background PDF extraction',
-        totalPages: 0,
+        currentStage: shouldDeferStart ? 'Queued — Waiting to process' : 'Queued for background PDF extraction',
+        totalPages: detectedPageCount,
         completedPages: 0,
         failedPages: 0,
         totalQuestions: 0,
@@ -472,6 +579,11 @@ parser2Router.post(
         originalPdfFileName: questionFile.originalname || 'questions.pdf',
         sourceQuestionPdfName: questionFile.originalname,
         sourceSolutionPdfName: solName || answerKeyFileName,
+        batchId: cleanBatchId,
+        batchName: cleanBatchId ? String(rawBatchName || '').trim().slice(0, 120) || undefined : undefined,
+        batchOrder: validBatchOrder,
+        batchTotal: validBatchTotal,
+        batchCreatedAt: cleanBatchId ? String(rawBatchCreatedAt || now).slice(0, 64) : undefined,
         lastActivityAt: now,
         createdAt: now,
         updatedAt: now
@@ -479,10 +591,12 @@ parser2Router.post(
 
       await saveParser2Job(newJob);
 
-      // Enqueue server-side background execution cleanly (non-blocking)
-      jobQueueService.startJob(jobId).catch(err => {
-        console.warn(`[Parser2Routes] Auto-start note for job ${jobId}:`, err.message);
-      });
+      // Single-PDF mode starts immediately; Batch Upload mode defers until all selected PDFs finish uploading
+      if (!shouldDeferStart) {
+        jobQueueService.startJob(jobId).catch(err => {
+          console.warn(`[Parser2Routes] Auto-start note for job ${jobId}:`, err.message);
+        });
+      }
 
       return res.status(201).json({ success: true, job: newJob });
     } catch (err: any) {
@@ -491,6 +605,229 @@ parser2Router.post(
     }
   }
 );
+
+// -------------------------------------------------------------
+// 1B. Batch Upload Mode (2–3 Independent PDF Parsing Jobs)
+// -------------------------------------------------------------
+parser2Router.get('/batches', async (req, res) => {
+  if (!requireAdminIfIdentified(req, res)) return;
+  try {
+    const allJobs = await getParser2Jobs();
+    const batches = buildBatchSummaries(allJobs);
+    return res.json({ success: true, batches, totalBatches: batches.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+parser2Router.post(
+  '/batches',
+  upload.array('questionPdfs', MAX_BATCH_PDFS),
+  async (req: express.Request, res: express.Response) => {
+    if (!requireAdminIfIdentified(req, res)) return;
+    try {
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        return res.status(400).json({ success: false, error: 'Please upload between 1 and 3 PDF files for a batch.' });
+      }
+      if (files.length > MAX_BATCH_PDFS) {
+        return res.status(400).json({
+          success: false,
+          error: `Batch upload allows a maximum of ${MAX_BATCH_PDFS} PDF files at once.`
+        });
+      }
+
+      for (const file of files) {
+        if (!isValidPdfBuffer(file.buffer)) {
+          return res.status(400).json({
+            success: false,
+            error: `File "${file.originalname || 'unknown'}" is not a valid PDF document.`
+          });
+        }
+      }
+
+      const currentSettings = await getParser2Settings();
+      const {
+        batchName: rawBatchName,
+        defaultSubject = 'Combined',
+        ocrEngine = currentSettings.defaultProvider || 'gemini',
+        geminiModel = currentSettings.geminiModel || 'gemini-4-hydrogen',
+        mistralModel = currentSettings.mistralModel || 'mistral-ocr-latest',
+        enableGeminiVerification = 'true',
+        allowProviderFallback,
+        fallbackProvider,
+        autoScanAnswerKey,
+        itemsMeta: rawItemsMeta
+      } = req.body;
+
+      let parsedItemsMeta: Array<{
+        testName?: string;
+        subject?: string;
+        chapter?: string;
+        questionRange?: string;
+      }> = [];
+      if (typeof rawItemsMeta === 'string' && rawItemsMeta.trim()) {
+        try {
+          const parsed = JSON.parse(rawItemsMeta);
+          if (Array.isArray(parsed)) parsedItemsMeta = parsed;
+        } catch {
+          parsedItemsMeta = [];
+        }
+      }
+
+      const batchId = `batch-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const batchCreatedAt = new Date().toISOString();
+      const batchName =
+        String(rawBatchName || '').trim().slice(0, 120) ||
+        `Batch (${files.length} PDF${files.length === 1 ? '' : 's'}) — ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })}`;
+
+      const resolvedAllowFallback =
+        allowProviderFallback !== undefined
+          ? allowProviderFallback === 'true' || allowProviderFallback === true
+          : currentSettings.allowProviderFallback !== false;
+
+      const resolvedAutoScanAnswerKey =
+        autoScanAnswerKey !== undefined
+          ? autoScanAnswerKey === 'true' || autoScanAnswerKey === true
+          : currentSettings.autoScanAnswerKey !== false;
+
+      // Step 1: Upload all PDFs independently first and create separate persistent jobs (NEVER merge PDFs)
+      const createdJobs: Parser2Job[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const meta = parsedItemsMeta[i] || {};
+        const jobId = `job-${Date.now()}-${i + 1}-${Math.random().toString(36).substring(2, 6)}`;
+        const now = new Date().toISOString();
+        const detectedPageCount = await jobQueueService.countPdfPages(file.buffer);
+
+        const qUpload = await uploadParser2Asset(
+          jobId,
+          'source',
+          'questions.pdf',
+          file.buffer,
+          file.mimetype || 'application/pdf'
+        );
+
+        const qSource: Parser2SourceFile = {
+          id: `file-q-${jobId}`,
+          jobId,
+          fileType: 'question_pdf',
+          fileName: file.originalname || `test_${i + 1}.pdf`,
+          fileSize: file.size,
+          storageKey: qUpload.storageKey,
+          mimeType: file.mimetype || 'application/pdf',
+          pageCount: detectedPageCount,
+          uploadedAt: now
+        };
+        await saveParser2SourceFile(qSource);
+
+        const cleanName = (meta.testName || file.originalname.replace(/\.pdf$/i, '') || `NEET Test ${i + 1}`).trim();
+        const newJob: Parser2Job = {
+          id: jobId,
+          testName: cleanName,
+          subject: (meta.subject || defaultSubject || 'Combined') as any,
+          chapter: String(meta.chapter || '').trim(),
+          questionRange: String(meta.questionRange || '').trim(),
+          ocrEngine: ocrEngine as any,
+          geminiModel: String(geminiModel || 'gemini-4-hydrogen').trim(),
+          mistralModel: String(mistralModel || 'mistral-ocr-latest').trim(),
+          enableGeminiVerification: enableGeminiVerification === 'true' || enableGeminiVerification === true,
+          allowProviderFallback: resolvedAllowFallback,
+          fallbackProvider: (fallbackProvider as any) || currentSettings.fallbackProvider || 'gemini',
+          autoScanAnswerKey: resolvedAutoScanAnswerKey,
+          status: 'queued',
+          currentStage: 'Queued — Waiting to process',
+          totalPages: detectedPageCount,
+          completedPages: 0,
+          failedPages: 0,
+          totalQuestions: 0,
+          questionsDetected: 0,
+          questionsSaved: 0,
+          savedVerified: false,
+          verifiedQuestions: 0,
+          reviewRequiredCount: 0,
+          manuallyEditedCount: 0,
+          figureCount: 0,
+          qualityScore: null,
+          estimatedCostUsd: 0,
+          hasAnswerKey: false,
+          retryCount: 0,
+          originalPdfFileName: file.originalname || `test_${i + 1}.pdf`,
+          sourceQuestionPdfName: file.originalname,
+          batchId,
+          batchName,
+          batchOrder: i + 1,
+          batchTotal: files.length,
+          batchCreatedAt,
+          lastActivityAt: now,
+          createdAt: now,
+          updatedAt: now
+        };
+        await saveParser2Job(newJob);
+        createdJobs.push(newJob);
+      }
+
+      // Step 2: Start sequential processing (strictly PDF #1 first; #2 and #3 remain queued)
+      const queueResult = await jobQueueService.startBatchQueue(batchId);
+
+      return res.status(201).json({
+        success: true,
+        batchId,
+        batchName,
+        jobs: createdJobs,
+        queue: queueResult
+      });
+    } catch (err: any) {
+      console.error('[Parser2Routes] Batch creation error:', err);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  }
+);
+
+parser2Router.post('/batches/:batchId/start', async (req, res) => {
+  if (!requireAdminIfIdentified(req, res)) return;
+  try {
+    const cleanBatchId = sanitizeBatchId(req.params.batchId);
+    if (!cleanBatchId) {
+      return res.status(400).json({ success: false, error: 'Valid batchId is required.' });
+    }
+    const result = await jobQueueService.startBatchQueue(cleanBatchId);
+    return res.json({
+      success: true,
+      batchId: cleanBatchId,
+      ...result,
+      message: result.startedJobId
+        ? 'Sequential batch processing started (processing 1 PDF at a time).'
+        : result.alreadyRunning
+        ? 'Another PDF is currently processing; this batch will automatically continue next in sequence.'
+        : 'No queued PDFs remaining in this batch.'
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+parser2Router.post('/batches/:batchId/retry-failed', async (req, res) => {
+  if (!requireAdminIfIdentified(req, res)) return;
+  try {
+    const cleanBatchId = sanitizeBatchId(req.params.batchId);
+    if (!cleanBatchId) {
+      return res.status(400).json({ success: false, error: 'Valid batchId is required.' });
+    }
+    const result = await jobQueueService.retryFailedBatchJobs(cleanBatchId);
+    return res.json({
+      success: true,
+      batchId: cleanBatchId,
+      ...result,
+      message:
+        result.retriedJobIds.length > 0
+          ? `Queued ${result.retriedJobIds.length} failed PDF(s) for sequential retry (completed PDFs untouched).`
+          : 'No failed or stalled PDFs found in this batch.'
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 // -------------------------------------------------------------
 // 2. Job Detail & Pipeline Actions

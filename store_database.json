@@ -34554,6 +34554,64 @@
       "type": "chapter_test",
       "updatedAt": "2026-11-17T16:09:21.492Z",
       "visibility": "public"
+    },
+    {
+      "allowMultipleAttempts": true,
+      "attemptLimit": "unlimited",
+      "categoryIds": [
+        "full_subject"
+      ],
+      "chapter": "",
+      "code": "#P2-59",
+      "correctMarks": 4,
+      "createdAt": "2026-11-21T14:17:43.159Z",
+      "description": "Verified NEET Mock Test (8 Questions)",
+      "difficulty": "Moderate",
+      "discountedPrice": 0,
+      "durationMinutes": 60,
+      "folderName": "NCERTify Parser Series",
+      "fullDescription": "Full official CBT Mock Test parsed and verified by NCERTify AI Parser. Target Year: NEET 2025. Contains complete original figures, step-by-step solutions, and NTA scoring.",
+      "id": "cbt-p2-1795270663158",
+      "instructions": [
+        "+4 marks for every correct response",
+        "-1 mark for every incorrect response",
+        "0 marks for unattempted questions",
+        "Calculators and external aids are prohibited",
+        "Timer begins as soon as you enter the exam interface"
+      ],
+      "isBilingual": true,
+      "isFree": false,
+      "isPaid": true,
+      "isPurchased": true,
+      "isStandalone": false,
+      "language": "bilingual",
+      "languages": [
+        "en",
+        "hi"
+      ],
+      "maxMarks": 32,
+      "negativeMarks": 1,
+      "originalPrice": 0,
+      "price": 0,
+      "questionsCount": 8,
+      "shortDescription": "Verified NEET Mock Test (8 Questions)",
+      "showLeaderboard": true,
+      "sourceJobId": "job-1795270651053-pc1pe",
+      "status": "published",
+      "subject": "Combined",
+      "subjects": [
+        "Physics",
+        "Chemistry",
+        "Biology"
+      ],
+      "testNumber": "Test P2-546",
+      "testTypeCategory": "full_subject",
+      "title": "__AUDIT_TEMP_CBT_TEST__",
+      "totalMarks": 32,
+      "totalQuestions": 8,
+      "type": "subject_test",
+      "updatedAt": "2026-11-21T14:17:43.159Z",
+      "visibility": "public"
     }
   ],
   "parser2_jobs": [
@@ -42377,5 +42435,6 @@
       "createdAt": "2026-01-01T00:00:00.000Z",
       "updatedAt": "2026-01-01T00:00:00.000Z"
     }
-  ]
+  ],
+  "deleted_product_ids": []
 }

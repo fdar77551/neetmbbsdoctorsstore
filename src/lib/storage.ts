@@ -18,7 +18,8 @@ import {
   set as rtdbSet,
   get as rtdbGet,
   remove as rtdbRemove,
-  onValue
+  onValue,
+  getAdminRequestHeaders
 } from './firebase';
 
 const PRODUCTS_KEY = 'neetmbbs_products_v2';
@@ -57,7 +58,38 @@ export function markOrderDeleted(orderId: string): void {
   } catch (e) {}
 }
 
+export function isProductPubliclyVisible(p: Partial<Product> | null | undefined): boolean {
+  if (!p || !p.id) return false;
+  if (p.isDeleted === true) return false;
+  if (p.isActive === false) return false;
+  if (p.isPublished === false) return false;
+  const status = String(p.status || '').toLowerCase().trim();
+  if (status === 'draft' || status === 'inactive' || status === 'deleted' || status === 'archived') return false;
+  const visibility = String(p.visibility || '').toLowerCase().trim();
+  if (visibility === 'draft' || visibility === 'private' || visibility === 'unlisted' || visibility === 'hidden') return false;
+  return true;
+}
+
+export interface ProductMutationResult {
+  success: boolean;
+  verified: boolean;
+  product?: Product;
+  products?: Product[];
+  totalCount?: number;
+  publicCount?: number;
+  deletedId?: string;
+  deletedR2Keys?: string[];
+  skippedSharedR2Keys?: string[];
+  r2CleanupError?: string;
+  source?: string;
+  error?: string;
+}
+
+let authoritativeProductApiAvailable = false;
+
 export function getDeletedProductIds(): Set<string> {
+  // Never let stale browser-only tombstones hide live database records once the authoritative API responds
+  if (authoritativeProductApiAvailable) return new Set<string>();
   try {
     const raw = localStorage.getItem(DELETED_PRODUCTS_KEY);
     if (raw) {
@@ -68,12 +100,37 @@ export function getDeletedProductIds(): Set<string> {
   return new Set<string>();
 }
 
+export function clearStaleDeletedProductIds(): void {
+  try {
+    localStorage.removeItem(DELETED_PRODUCTS_KEY);
+  } catch (e) {}
+}
+
 export function markProductDeleted(productId: string): void {
   try {
     const cleanId = productId.trim();
-    const set = getDeletedProductIds();
+    const set = new Set<string>();
+    const raw = localStorage.getItem(DELETED_PRODUCTS_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) arr.forEach((id: any) => { if (id) set.add(String(id).trim()); });
+    }
     set.add(cleanId);
     localStorage.setItem(DELETED_PRODUCTS_KEY, JSON.stringify(Array.from(set)));
+  } catch (e) {}
+}
+
+export function unmarkProductDeleted(productId: string): void {
+  try {
+    const cleanId = productId.trim();
+    const raw = localStorage.getItem(DELETED_PRODUCTS_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      const next = arr.filter((id: any) => String(id).trim() !== cleanId);
+      if (next.length > 0) localStorage.setItem(DELETED_PRODUCTS_KEY, JSON.stringify(next));
+      else localStorage.removeItem(DELETED_PRODUCTS_KEY);
+    }
   } catch (e) {}
 }
 
@@ -748,19 +805,25 @@ export function initRealtimeFirebaseSync(): void {
   try {
     if (rtdb) {
       // 1. Live Products Listener from Firebase Realtime Database
+      // Used strictly as a realtime trigger when authoritative API is active (never overwrites D1 with stale RTDB data)
       const productsRef = ref(rtdb, 'products');
       onValue(productsRef, (snapshot) => {
-        const val = snapshot.val();
-        if (val) {
-          const deletedProds = getDeletedProductIds();
-          const prodList: Product[] = (Array.isArray(val) ? val.filter(Boolean) : Object.values(val))
-            .filter(p => p && p.id && !deletedProds.has(p.id));
-          const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
-          if (cleanProds.length > 0) {
-            safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
-            window.dispatchEvent(new Event('neetmbbs_products_updated'));
-          }
+        if (authoritativeProductApiAvailable) {
+          refreshProductsFromDatabase('all').catch(() => {});
+          return;
         }
+        const val = snapshot.val();
+        if (val === null || val === undefined) {
+          safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify([]));
+          window.dispatchEvent(new Event('neetmbbs_products_updated'));
+          return;
+        }
+        const deletedProds = getDeletedProductIds();
+        const prodList: Product[] = (Array.isArray(val) ? val.filter(Boolean) : Object.values(val))
+          .filter(p => p && p.id && !deletedProds.has(p.id));
+        const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
+        safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
+        window.dispatchEvent(new Event('neetmbbs_products_updated'));
       }, (err) => console.warn('Firebase RTDB products listener notice:', err));
 
       // 2. Live Orders Listener from Firebase Realtime Database
@@ -977,18 +1040,8 @@ export async function syncDataFromDatabase(): Promise<void> {
       }
     }
 
-    // 1. Direct fetch from Firebase Realtime Database (Primary source of truth for Netlify & everywhere)
-    const remoteProducts = await fetchFromFirebaseRTDBRest('products');
-    if (remoteProducts && (Array.isArray(remoteProducts) || typeof remoteProducts === 'object')) {
-      const deletedProds = getDeletedProductIds();
-      const prodList: Product[] = (Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts))
-        .filter(p => p && p.id && !deletedProds.has(p.id));
-      const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
-      if (cleanProds.length > 0) {
-        safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
-        window.dispatchEvent(new Event('neetmbbs_products_updated'));
-      }
-    }
+    // 1. Primary authoritative fetch for products (always uncached from D1/Backend API first)
+    await refreshProductsFromDatabase('all');
 
     const remoteBanners = await fetchFromFirebaseRTDBRest('banners');
     if (remoteBanners && (Array.isArray(remoteBanners) || typeof remoteBanners === 'object')) {
@@ -1041,14 +1094,7 @@ export async function syncDataFromDatabase(): Promise<void> {
     }
 
     // 2. Safely check Server DB / Cloudflare D1 if backend server is running
-    const prodData = await safeJsonFetch('/api/db/products');
-    if (prodData && prodData.success && Array.isArray(prodData.products) && prodData.products.length > 0) {
-      const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodData.products).map(sanitizeProductForStorage));
-      safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
-      window.dispatchEvent(new Event('neetmbbs_products_updated'));
-    }
-
-    const ordData = await safeJsonFetch('/api/db/orders');
+    const ordData = await safeJsonFetch('/api/db/orders', { cache: 'no-store' });
     if (ordData && ordData.success && Array.isArray(ordData.orders) && ordData.orders.length > 0) {
       const cleanOrders = sortOrdersNewestFirst(deduplicateById<Order>(ordData.orders).map(sanitizeOrderForStorage));
       safeSetLocalStorage(ORDERS_KEY, JSON.stringify(cleanOrders));
@@ -1208,86 +1254,112 @@ export function saveStoredProducts(products: Product[]): void {
   }
 }
 
-export function addProduct(product: Product): void {
-  const prodWithDate: Product = {
-    ...product,
-    createdAt: product.createdAt || new Date().toISOString()
+export async function refreshProductsFromDatabase(
+  scope: 'all' | 'public' = 'all'
+): Promise<{ success: boolean; products: Product[]; totalCount: number; publicCount: number; source: string; error?: string }> {
+  const query = scope === 'public' ? '?scope=public' : '';
+  const apiUrl = `/api/db/products${query}`;
+  try {
+    const res = await fetch(apiUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders({
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache'
+      })
+    });
+    const contentType = res.headers.get('content-type') || '';
+
+    if (res.ok && contentType.includes('application/json')) {
+      const data = await res.json();
+      if (data && data.success && Array.isArray(data.products)) {
+        authoritativeProductApiAvailable = true;
+        clearStaleDeletedProductIds();
+        const cleanProds = sortProductsNewestFirst(
+          deduplicateById<Product>(data.products).map(sanitizeProductForStorage)
+        );
+        safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
+        window.dispatchEvent(new Event('neetmbbs_products_updated'));
+        const publicCount = typeof data.publicCount === 'number'
+          ? data.publicCount
+          : cleanProds.filter(isProductPubliclyVisible).length;
+        return {
+          success: true,
+          products: cleanProds,
+          totalCount: typeof data.totalCount === 'number' ? data.totalCount : cleanProds.length,
+          publicCount,
+          source: data.source || 'cloudflare_d1'
+        };
+      }
+      const errMsg = data?.error || 'Product API returned invalid response.';
+      console.error('[Products Sync] API error:', errMsg);
+      return {
+        success: false,
+        products: getStoredProducts(),
+        totalCount: getStoredProducts().length,
+        publicCount: getStoredProducts().filter(isProductPubliclyVisible).length,
+        source: 'cache_fallback',
+        error: errMsg
+      };
+    }
+
+    // Backend explicitly returned an HTTP error (e.g. 500 D1 schema error) — surface it clearly!
+    if (!res.ok) {
+      let errMsg = `Products API returned HTTP ${res.status}`;
+      if (contentType.includes('application/json')) {
+        try {
+          const errBody = await res.json();
+          if (errBody?.error) errMsg = errBody.error;
+        } catch {}
+      }
+      console.error('[Products Sync] Backend error:', errMsg);
+      // Do NOT hide backend failure silently, only read RTDB if it's pure static hosting
+      return {
+        success: false,
+        products: getStoredProducts(),
+        totalCount: getStoredProducts().length,
+        publicCount: getStoredProducts().filter(isProductPubliclyVisible).length,
+        source: 'error',
+        error: errMsg
+      };
+    }
+  } catch (networkErr: any) {
+    console.warn('[Products Sync] Network error reaching /api/db/products:', networkErr?.message);
+  }
+
+  // Fallback for pure static hosting where /api/db/products returns HTML SPA or is unreachable
+  const remoteProducts = await fetchFromFirebaseRTDBRest('products');
+  if (remoteProducts === null) {
+    const existing = getStoredProducts();
+    return {
+      success: true,
+      products: existing,
+      totalCount: existing.length,
+      publicCount: existing.filter(isProductPubliclyVisible).length,
+      source: 'local_cache'
+    };
+  }
+  const prodList: Product[] = (Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts))
+    .filter((p: any) => p && p.id);
+  const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
+  safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
+  window.dispatchEvent(new Event('neetmbbs_products_updated'));
+  return {
+    success: true,
+    products: cleanProds,
+    totalCount: cleanProds.length,
+    publicCount: cleanProds.filter(isProductPubliclyVisible).length,
+    source: 'firebase_rtdb_fallback'
   };
-  const current = getStoredProducts();
-  const updated = sortProductsNewestFirst(
-    deduplicateById<Product>([prodWithDate, ...current.filter(p => p.id !== prodWithDate.id)])
-  );
-  saveStoredProducts(updated);
-
-  // 1. Direct REST Sync to Firebase Realtime Database
-  syncToFirebaseRTDBRest(`products/${prodWithDate.id}`, prodWithDate);
-  const prodMap: Record<string, Product> = {};
-  updated.forEach(p => { if (p.id) prodMap[p.id] = p; });
-  syncToFirebaseRTDBRest('products', prodMap);
-
-  // 2. Sync to Server & Cloudflare D1 (if Express backend running)
-  fetch('/api/db/products', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(prodWithDate)
-  }).catch(() => {});
-
-  // 3. Sync via Firebase Realtime Database SDK
-  try {
-    if (rtdb && prodWithDate.id) {
-      rtdbSet(ref(rtdb, `products/${prodWithDate.id}`), prodWithDate).catch(err =>
-        console.warn('Firebase RTDB product add sync note:', err)
-      );
-    }
-  } catch (rtdbErr) {
-    console.warn('RTDB sync note:', rtdbErr);
-  }
 }
 
-export function updateProduct(updatedProduct: Product): void {
-  const current = getStoredProducts();
-  const updated = current.map(p => p.id === updatedProduct.id ? updatedProduct : p);
-  saveStoredProducts(updated);
-
-  // 1. Direct REST Sync to Firebase Realtime Database
-  syncToFirebaseRTDBRest(`products/${updatedProduct.id}`, updatedProduct);
-  const prodMap: Record<string, Product> = {};
-  updated.forEach(p => { if (p.id) prodMap[p.id] = p; });
-  syncToFirebaseRTDBRest('products', prodMap);
-
-  // 2. Sync to Server & Cloudflare D1
-  fetch('/api/db/products', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(updatedProduct)
-  }).catch(() => {});
-
-  // 3. Sync via Firebase Realtime Database SDK
-  try {
-    if (rtdb && updatedProduct.id) {
-      rtdbSet(ref(rtdb, `products/${updatedProduct.id}`), updatedProduct).catch(err =>
-        console.warn('Firebase RTDB product update sync note:', err)
-      );
-    }
-  } catch (rtdbErr) {
-    console.warn('RTDB sync note:', rtdbErr);
-  }
-}
-
-export function deleteProduct(productId: string): void {
-  const cleanId = productId.trim();
-  markProductDeleted(cleanId);
-  const current = getStoredProducts();
-  const updated = current.filter(p => p.id !== cleanId);
-  saveStoredProducts(updated);
-
-  // Clean up user purchases and download records associated with this deleted PDF
+function purgeDeletedProductReferencesFromLocalState(cleanId: string): void {
   try {
     const rawPurchases = localStorage.getItem('neetmbbs_purchased_pdfs_v2');
     if (rawPurchases) {
       const parsed = JSON.parse(rawPurchases);
       if (Array.isArray(parsed)) {
-        const cleanedPurchases = parsed.filter(p => (p.id || p.productId) !== cleanId);
+        const cleanedPurchases = parsed.filter((p: any) => (p.id || p.productId) !== cleanId);
         localStorage.setItem('neetmbbs_purchased_pdfs_v2', JSON.stringify(cleanedPurchases));
         window.dispatchEvent(new Event('neetmbbs_purchases_updated'));
       }
@@ -1305,26 +1377,223 @@ export function deleteProduct(productId: string): void {
     }
   } catch (e) {}
 
-  // 1. Direct REST Sync to Firebase Realtime Database
-  fetch(`${FIREBASE_RTDB_BASE}/products/${cleanId}.json`, { method: 'DELETE' }).catch(() => {});
-  const prodMap: Record<string, Product> = {};
-  updated.forEach(p => { if (p.id) prodMap[p.id] = p; });
-  syncToFirebaseRTDBRest('products', prodMap);
-
-  // 2. Sync to Server & Cloudflare D1
-  fetch(`/api/db/products/${cleanId}`, {
-    method: 'DELETE'
-  }).catch(() => {});
-
-  // 3. Sync via Firebase Realtime Database SDK
   try {
-    if (rtdb && cleanId) {
-      rtdbRemove(ref(rtdb, `products/${cleanId}`)).catch(err =>
-        console.warn('Firebase RTDB product delete sync note:', err)
-      );
+    const rawCart = localStorage.getItem(CART_KEY);
+    if (rawCart) {
+      const parsed = JSON.parse(rawCart);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter((item: any) => item?.product?.id !== cleanId);
+        if (cleaned.length !== parsed.length) {
+          localStorage.setItem(CART_KEY, JSON.stringify(cleaned));
+          window.dispatchEvent(new Event('neetmbbs_cart_updated'));
+        }
+      }
     }
-  } catch (rtdbErr) {
-    console.warn('RTDB delete note:', rtdbErr);
+  } catch (e) {}
+
+  try {
+    const rawWishlist = localStorage.getItem(WISHLIST_KEY);
+    if (rawWishlist) {
+      const parsed = JSON.parse(rawWishlist);
+      if (Array.isArray(parsed)) {
+        const cleaned = parsed.filter((id: any) => id !== cleanId);
+        if (cleaned.length !== parsed.length) {
+          localStorage.setItem(WISHLIST_KEY, JSON.stringify(cleaned));
+          window.dispatchEvent(new Event('neetmbbs_wishlist_updated'));
+        }
+      }
+    }
+  } catch (e) {}
+}
+
+export async function addProduct(product: Product): Promise<ProductMutationResult> {
+  const now = new Date().toISOString();
+  const prodWithDate: Product = {
+    ...product,
+    id: String(product.id || `${product.type || 'item'}-${Date.now()}`).trim(),
+    createdAt: product.createdAt || now,
+    updatedAt: now
+  };
+
+  try {
+    const res = await fetch('/api/db/products', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(prodWithDate)
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        success: false,
+        verified: false,
+        error: `Database API returned non-JSON response (HTTP ${res.status}). Verify the backend Worker/server is deployed.`
+      };
+    }
+    const data = await res.json();
+    if (!res.ok || !data?.success || data?.verified === false) {
+      return {
+        success: false,
+        verified: false,
+        error: data?.error || `Failed to save product (HTTP ${res.status}).`
+      };
+    }
+
+    authoritativeProductApiAvailable = true;
+    unmarkProductDeleted(prodWithDate.id);
+    clearStaleDeletedProductIds();
+
+    const serverProducts: Product[] = Array.isArray(data.products)
+      ? sortProductsNewestFirst(deduplicateById<Product>(data.products).map(sanitizeProductForStorage))
+      : sortProductsNewestFirst(deduplicateById<Product>([data.product || prodWithDate, ...getStoredProducts()]).map(sanitizeProductForStorage));
+
+    safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(serverProducts));
+    window.dispatchEvent(new Event('neetmbbs_products_updated'));
+
+    return {
+      success: true,
+      verified: true,
+      product: data.product || prodWithDate,
+      products: serverProducts,
+      totalCount: typeof data.totalCount === 'number' ? data.totalCount : serverProducts.length,
+      publicCount: typeof data.publicCount === 'number' ? data.publicCount : serverProducts.filter(isProductPubliclyVisible).length,
+      source: 'cloudflare_d1'
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      verified: false,
+      error: `Network error saving product to database: ${err?.message || 'Unable to reach server'}`
+    };
+  }
+}
+
+export async function updateProduct(updatedProduct: Product): Promise<ProductMutationResult> {
+  const cleanId = String(updatedProduct.id || '').trim();
+  if (!cleanId) {
+    return { success: false, verified: false, error: 'Product ID is missing.' };
+  }
+  const payload: Product = {
+    ...updatedProduct,
+    id: cleanId,
+    updatedAt: new Date().toISOString()
+  };
+
+  try {
+    const res = await fetch(`/api/db/products/${encodeURIComponent(cleanId)}`, {
+      method: 'PUT',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        success: false,
+        verified: false,
+        error: `Database API returned non-JSON response (HTTP ${res.status}). Verify the backend Worker/server is deployed.`
+      };
+    }
+    const data = await res.json();
+    if (!res.ok || !data?.success || data?.verified === false) {
+      return {
+        success: false,
+        verified: false,
+        error: data?.error || `Failed to update product (HTTP ${res.status}).`
+      };
+    }
+
+    authoritativeProductApiAvailable = true;
+    clearStaleDeletedProductIds();
+
+    const serverProducts: Product[] = Array.isArray(data.products)
+      ? sortProductsNewestFirst(deduplicateById<Product>(data.products).map(sanitizeProductForStorage))
+      : getStoredProducts().map(p => p.id === cleanId ? (data.product || payload) : p);
+
+    safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(serverProducts));
+    window.dispatchEvent(new Event('neetmbbs_products_updated'));
+
+    return {
+      success: true,
+      verified: true,
+      product: data.product || payload,
+      products: serverProducts,
+      totalCount: typeof data.totalCount === 'number' ? data.totalCount : serverProducts.length,
+      publicCount: typeof data.publicCount === 'number' ? data.publicCount : serverProducts.filter(isProductPubliclyVisible).length,
+      deletedR2Keys: data.deletedR2Keys,
+      skippedSharedR2Keys: data.skippedSharedR2Keys,
+      r2CleanupError: data.r2CleanupError,
+      source: 'cloudflare_d1'
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      verified: false,
+      error: `Network error updating product in database: ${err?.message || 'Unable to reach server'}`
+    };
+  }
+}
+
+export async function deleteProduct(productId: string): Promise<ProductMutationResult> {
+  const cleanId = String(productId || '').trim();
+  if (!cleanId) {
+    return { success: false, verified: false, error: 'Product ID is required.' };
+  }
+
+  try {
+    const res = await fetch(`/api/db/products/${encodeURIComponent(cleanId)}`, {
+      method: 'DELETE',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders({ 'Content-Type': 'application/json' })
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return {
+        success: false,
+        verified: false,
+        error: `Delete failed: backend returned non-JSON response (HTTP ${res.status}). Product was NOT deleted.`
+      };
+    }
+
+    const data = await res.json();
+    if (!res.ok || !data?.success || data?.verifiedDeleted !== true) {
+      return {
+        success: false,
+        verified: false,
+        error: data?.error || `Failed to verify deletion in database (HTTP ${res.status}). Product was NOT removed.`
+      };
+    }
+
+    // Confirmed permanent deletion from production database!
+    authoritativeProductApiAvailable = true;
+    clearStaleDeletedProductIds();
+
+    const serverProducts: Product[] = Array.isArray(data.products)
+      ? sortProductsNewestFirst(deduplicateById<Product>(data.products).map(sanitizeProductForStorage))
+      : getStoredProducts().filter(p => p.id !== cleanId);
+
+    safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(serverProducts));
+    purgeDeletedProductReferencesFromLocalState(cleanId);
+    window.dispatchEvent(new Event('neetmbbs_products_updated'));
+
+    return {
+      success: true,
+      verified: true,
+      deletedId: cleanId,
+      products: serverProducts,
+      totalCount: typeof data.totalCount === 'number' ? data.totalCount : serverProducts.length,
+      publicCount: typeof data.publicCount === 'number' ? data.publicCount : serverProducts.filter(isProductPubliclyVisible).length,
+      deletedR2Keys: data.deletedR2Keys,
+      skippedSharedR2Keys: data.skippedSharedR2Keys,
+      r2CleanupError: data.r2CleanupError,
+      source: 'cloudflare_d1'
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      verified: false,
+      error: `Network error deleting product from database: ${err?.message || 'Unable to reach server'}. Product was NOT removed.`
+    };
   }
 }
 

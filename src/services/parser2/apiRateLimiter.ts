@@ -525,6 +525,9 @@ export class ApiRateLimiter {
       try {
         return await this.enqueueSingleAttempt(provider, fn, options.signal);
       } catch (err) {
+        if (options.signal?.aborted) {
+          throw err;
+        }
         const category = classifyApiError(err);
         const statusCode = extractStatusCode(err);
         const retryAfterMs = extractRetryAfterMs(err);
@@ -580,6 +583,12 @@ export class ApiRateLimiter {
           st.pausedUntilMs = Math.max(st.pausedUntilMs, Math.min(Date.now() + hardCap, nextRetryAtMs));
         }
 
+        const transientDetail = statusCode
+          ? `HTTP ${statusCode}`
+          : /deadline|timed?\s*out|abort/i.test(errMsg)
+          ? 'request deadline'
+          : 'temporary network hiccup';
+
         const notice: RetryNotice = {
           provider,
           label,
@@ -593,10 +602,10 @@ export class ApiRateLimiter {
           reason:
             category === 'rate_limit'
               ? `Rate limited (${statusCode || 429})${retryAfterMs ? ` [Retry-After ${Math.round(retryAfterMs / 1000)}s]` : ''} — waiting ${(delayMs / 1000).toFixed(1)}s before retry ${attempt}/${maxRetries}`
-              : `Transient error (${statusCode || 'network/timeout'}) — waiting ${(delayMs / 1000).toFixed(1)}s before retry ${attempt}/${maxRetries}`,
+              : `Retry scheduled (${transientDetail}) — waiting ${(delayMs / 1000).toFixed(1)}s before attempt ${attempt + 1}/${maxRetries + 1}`,
         };
 
-        console.log(`[ApiRateLimiter:${provider}] ${label}: ${notice.reason}`);
+        console.info(`[ApiRateLimiter:${provider}] ${label}: ${notice.reason}`);
         if (options.onRetry) {
           try {
             options.onRetry(notice);

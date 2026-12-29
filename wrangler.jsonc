@@ -15,5 +15,11 @@
       "database_name": "neetmbbsdoctorsstore",
       "database_id": "daf5a141-af4a-4db6-b10d-ac3bbab28b72"
     }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "R2_BUCKET",
+      "bucket_name": "ncertify"
+    }
   ]
 }

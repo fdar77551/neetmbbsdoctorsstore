@@ -176,9 +176,30 @@ export interface Parser2Job {
   originalPdfFileName?: string;
   sourceQuestionPdfName?: string;
   sourceSolutionPdfName?: string;
+  batchId?: string;
+  batchName?: string;
+  batchOrder?: number;
+  batchTotal?: number;
+  batchCreatedAt?: string;
   lastActivityAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface Parser2BatchSummary {
+  batchId: string;
+  batchName: string;
+  createdAt: string;
+  totalJobs: number;
+  completedJobs: number;
+  processingJobs: number;
+  queuedJobs: number;
+  failedJobs: number;
+  pausedJobs: number;
+  totalPages: number;
+  completedPages: number;
+  totalQuestions: number;
+  jobs: Parser2Job[];
 }
 
 export interface Parser2SourceFile {

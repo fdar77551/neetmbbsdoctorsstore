@@ -4,7 +4,7 @@ import crypto from "crypto";
 import fs from "fs";
 import multer from "multer";
 import Razorpay from "razorpay";
-import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
+import { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { createServer as createViteServer } from "vite";
 import { generateInvoicePdfDoc, generateCombinedInvoicesPdfDoc } from "./src/lib/pdfInvoice";
 import { GoogleGenAI, Type } from "@google/genai";
@@ -117,6 +117,9 @@ interface DatabaseSchema {
   full_course_purchases?: any[];
   courses?: any[];
   test_categories?: any[];
+  deleted_product_ids?: string[];
+  free_trial_config?: any;
+  free_trial_attempts?: any[];
 }
 
 const SEED_PRODUCTS: any[] = [];
@@ -462,18 +465,144 @@ async function fetchFromFirebaseRTDB(path: string) {
   return null;
 }
 
+async function deleteFromFirebaseRTDB(path: string): Promise<boolean> {
+  try {
+    const url = `${FIREBASE_RTDB_BASE}/${path}.json`;
+    const resp = await fetch(url, { method: "DELETE" });
+    return resp.ok;
+  } catch (err: any) {
+    console.warn(`Firebase RTDB delete note (${path}):`, err.message);
+    return false;
+  }
+}
+
+function isProductPubliclyVisible(p: any): boolean {
+  if (!p || !p.id) return false;
+  if (p.isDeleted === true) return false;
+  if (p.isActive === false) return false;
+  if (p.isPublished === false) return false;
+  const status = String(p.status || "").toLowerCase().trim();
+  if (status === "draft" || status === "inactive" || status === "deleted" || status === "archived") return false;
+  const visibility = String(p.visibility || "").toLowerCase().trim();
+  if (visibility === "draft" || visibility === "private" || visibility === "unlisted" || visibility === "hidden") return false;
+  return true;
+}
+
+function setNoCacheHeaders(res: express.Response) {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.setHeader("Surrogate-Control", "no-store");
+}
+
+function collectProductR2KeysServer(product: any): string[] {
+  if (!product || typeof product !== "object") return [];
+  const urls: string[] = [];
+  if (typeof product.coverImage === "string") urls.push(product.coverImage);
+  if (typeof product.pdfUrl === "string") urls.push(product.pdfUrl);
+  if (Array.isArray(product.sampleImages)) {
+    for (const img of product.sampleImages) {
+      if (typeof img === "string") urls.push(img);
+    }
+  }
+  const keys = new Set<string>();
+  for (const u of urls) {
+    const trimmed = u.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) continue;
+    const isR2Like =
+      trimmed.startsWith("/api/r2/file/") ||
+      trimmed.startsWith("api/r2/file/") ||
+      trimmed.startsWith("/api/pdf/download/") ||
+      trimmed.startsWith("/storage/") ||
+      trimmed.includes(".r2.dev/") ||
+      trimmed.includes(".r2.cloudflarestorage.com/") ||
+      (!trimmed.startsWith("http://") && !trimmed.startsWith("https://"));
+    if (!isR2Like) continue;
+    const clean = extractCleanR2Key(trimmed);
+    if (clean) keys.add(clean);
+  }
+  return Array.from(keys);
+}
+
+function getReferencedR2KeysAcrossDb(db: DatabaseSchema, remainingProducts: any[]): Set<string> {
+  const ref = new Set<string>();
+  for (const p of remainingProducts) {
+    for (const k of collectProductR2KeysServer(p)) ref.add(k);
+  }
+  for (const b of db.banners || []) {
+    for (const k of collectProductR2KeysServer({ coverImage: b?.imageUrl })) ref.add(k);
+  }
+  for (const o of db.orders || []) {
+    if (Array.isArray(o?.items)) {
+      for (const it of o.items) {
+        for (const k of collectProductR2KeysServer(it)) ref.add(k);
+      }
+    }
+  }
+  for (const c of db.test_categories || []) {
+    for (const k of collectProductR2KeysServer({ coverImage: c?.bannerImageUrl })) ref.add(k);
+  }
+  return ref;
+}
+
+async function deleteUnreferencedR2Files(
+  candidateKeys: string[],
+  db: DatabaseSchema,
+  remainingProducts: any[]
+): Promise<{ deletedR2Keys: string[]; skippedSharedR2Keys: string[]; r2CleanupError?: string }> {
+  const unique = Array.from(new Set(candidateKeys.filter(Boolean)));
+  if (unique.length === 0) return { deletedR2Keys: [], skippedSharedR2Keys: [] };
+
+  const referenced = getReferencedR2KeysAcrossDb(db, remainingProducts);
+  const toDelete: string[] = [];
+  const skippedSharedR2Keys: string[] = [];
+
+  for (const key of unique) {
+    if (referenced.has(key)) skippedSharedR2Keys.push(key);
+    else toDelete.push(key);
+  }
+
+  const deletedR2Keys: string[] = [];
+  const errors: string[] = [];
+  for (const key of toDelete) {
+    fileBufferCache.delete(key);
+    if (!r2Client) {
+      errors.push(`${key}: R2 client not initialized`);
+      continue;
+    }
+    try {
+      await r2Client.send(
+        new DeleteObjectCommand({
+          Bucket: CLOUDFLARE_R2_BUCKET,
+          Key: key
+        })
+      );
+      deletedR2Keys.push(key);
+    } catch (err: any) {
+      errors.push(`${key}: ${err?.message || "delete failed"}`);
+    }
+  }
+
+  return {
+    deletedR2Keys,
+    skippedSharedR2Keys,
+    ...(errors.length > 0 ? { r2CleanupError: errors.join("; ") } : {})
+  };
+}
+
 // Initial Two-Way Database Hydration (Firebase RTDB + Cloudflare + Local)
 async function hydrateDualDatabases() {
   try {
     const db = loadDatabase();
+    const deletedProdIds = new Set<string>(Array.isArray(db.deleted_product_ids) ? db.deleted_product_ids : []);
     
-    // 1. Check if Firebase Realtime Database has products
+    // 1. Check if Firebase Realtime Database has products (skip any explicitly deleted IDs)
     const remoteProducts = await fetchFromFirebaseRTDB("products");
     if (remoteProducts && (Array.isArray(remoteProducts) || typeof remoteProducts === 'object')) {
-      const prodList: any[] = Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts);
+      const prodList: any[] = (Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts))
+        .filter((p: any) => p && p.id && !deletedProdIds.has(String(p.id).trim()));
       if (prodList.length > 0) {
         for (const p of prodList) {
-          if (!p || !p.id) continue;
           const exists = db.products.findIndex(localP => localP.id === p.id);
           if (exists >= 0) {
             db.products[exists] = { ...db.products[exists], ...p };
@@ -2229,82 +2358,295 @@ app.get("/api/leaderboard", async (req, res) => {
 // DATABASE REST API ENDPOINTS (Products, Orders, Users, Banners, etc.)
 // -------------------------------------------------------------
 
-// 1. PRODUCTS
-app.get("/api/db/products", async (_req, res) => {
+// 1. PRODUCTS (Authoritative single source of truth with verification & unreferenced R2 cleanup)
+app.get(["/api/db/products", "/api/d1/products"], async (req, res) => {
+  setNoCacheHeaders(res);
   try {
+    const scope = String(req.query.scope || "").toLowerCase();
     const db = loadDatabase();
-    return res.json({ success: true, products: db.products });
+    let allProducts = Array.isArray(db.products) ? db.products : [];
+    let source = "node_store_db";
+
+    // When Cloudflare D1 REST API token is configured, read from production D1 as authoritative source
+    if (CF_API_TOKEN) {
+      await initD1Tables();
+      const d1Res = await queryCloudflareD1(`SELECT * FROM products`);
+      if (d1Res?.success && Array.isArray(d1Res.result?.[0]?.results)) {
+        const rows = d1Res.result[0].results;
+        const parsed = rows.map((r: any) => {
+          let dataObj: any = {};
+          if (typeof r.data === "string" && r.data.trim()) {
+            try { dataObj = JSON.parse(r.data); } catch {}
+          }
+          const safeJsonArr = (v: any) => {
+            if (Array.isArray(v)) return v;
+            try { const a = JSON.parse(v || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+          };
+          return {
+            ...dataObj,
+            id: dataObj.id || r.id,
+            title: dataObj.title ?? r.title ?? "",
+            author: dataObj.author ?? r.author ?? "Verified Specialists",
+            type: dataObj.type ?? r.type ?? "book",
+            category: dataObj.category ?? r.category ?? "General",
+            price: Number(dataObj.price ?? r.price ?? 0),
+            originalPrice: Number(dataObj.originalPrice ?? r.originalPrice ?? 0),
+            rating: Number(dataObj.rating ?? r.rating ?? 4.8),
+            reviewsCount: Number(dataObj.reviewsCount ?? r.reviewsCount ?? 0),
+            coverImage: dataObj.coverImage ?? r.coverImage ?? "",
+            sampleImages: Array.isArray(dataObj.sampleImages) ? dataObj.sampleImages : safeJsonArr(r.sampleImages),
+            pdfUrl: dataObj.pdfUrl ?? r.pdfUrl ?? undefined,
+            description: dataObj.description ?? r.description ?? "",
+            features: Array.isArray(dataObj.features) ? dataObj.features : safeJsonArr(r.features),
+            tags: Array.isArray(dataObj.tags) ? dataObj.tags : safeJsonArr(r.tags),
+            pages: dataObj.pages !== undefined ? Number(dataObj.pages) : Number(r.pages || 0),
+            edition: dataObj.edition ?? r.edition ?? "",
+            isbn: dataObj.isbn ?? r.isbn ?? "",
+            inStock: dataObj.inStock !== undefined ? Boolean(dataObj.inStock) : r.inStock !== 0,
+            isBestSeller: dataObj.isBestSeller !== undefined ? Boolean(dataObj.isBestSeller) : Boolean(r.isBestSeller),
+            createdAt: dataObj.createdAt ?? r.createdAt ?? new Date().toISOString()
+          };
+        }).filter((p: any) => p && p.id);
+        allProducts = parsed;
+        source = "cloudflare_d1";
+      }
+    }
+
+    const publicProducts = allProducts.filter(isProductPubliclyVisible);
+    const products = scope === "public" ? publicProducts : allProducts;
+
+    return res.json({
+      success: true,
+      products,
+      count: products.length,
+      totalCount: allProducts.length,
+      publicCount: publicProducts.length,
+      source,
+      d1Configured: Boolean(CF_API_TOKEN),
+      timestamp: new Date().toISOString()
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.post("/api/db/products", async (req, res) => {
+app.post(["/api/db/products", "/api/d1/products"], async (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
-    const product = req.body;
-    if (!product || !product.title) {
+    const rawBody = req.body;
+    const incoming = Array.isArray(rawBody)
+      ? rawBody
+      : Array.isArray(rawBody?.products)
+      ? rawBody.products
+      : rawBody?.product
+      ? [rawBody.product]
+      : [rawBody];
+
+    const now = new Date().toISOString();
+    const deletedSet = new Set<string>(Array.isArray(db.deleted_product_ids) ? db.deleted_product_ids : []);
+    const savedProducts: any[] = [];
+
+    for (const rawProduct of incoming) {
+      if (!rawProduct || typeof rawProduct !== "object" || !rawProduct.title) continue;
+      const product = {
+        ...rawProduct,
+        id: String(rawProduct.id || `${rawProduct.type || "item"}-${Date.now()}`).trim(),
+        createdAt: rawProduct.createdAt || now,
+        updatedAt: now
+      };
+      const idx = db.products.findIndex(p => p.id === product.id);
+      if (idx >= 0) {
+        db.products[idx] = { ...db.products[idx], ...product };
+        savedProducts.push(db.products[idx]);
+      } else {
+        db.products.unshift(product);
+        savedProducts.push(product);
+      }
+      deletedSet.delete(product.id);
+    }
+
+    if (savedProducts.length === 0) {
       return res.status(400).json({ success: false, error: "Product title is required" });
     }
-    if (!product.id) {
-      product.id = `${product.type || 'item'}-${Date.now()}`;
-    }
-    const idx = db.products.findIndex(p => p.id === product.id);
-    if (idx >= 0) {
-      db.products[idx] = { ...db.products[idx], ...product };
-    } else {
-      db.products.unshift(product);
-    }
+
+    db.deleted_product_ids = Array.from(deletedSet);
     saveDatabase(db);
 
-    // Sync with Cloudflare D1
-    syncProductToD1(product).catch(err => console.warn("D1 sync notice:", err));
+    // Sync with Cloudflare D1 synchronously when configured so errors are never hidden
+    if (CF_API_TOKEN) {
+      for (const sp of savedProducts) {
+        const d1Result = await syncProductToD1(sp);
+        if (!d1Result || d1Result.success === false) {
+          return res.status(500).json({
+            success: false,
+            verified: false,
+            error: `Cloudflare D1 write failed for "${sp.id}": ${d1Result?.error || d1Result?.message || JSON.stringify(d1Result?.errors || d1Result)}`
+          });
+        }
+      }
+    }
 
-    // Sync with Firebase Realtime Database
-    syncToFirebaseRTDB("products", db.products).catch(e => console.warn(e));
+    // Mirror key-level updates to Firebase RTDB
+    await Promise.allSettled(
+      savedProducts.map(sp => syncToFirebaseRTDB(`products/${encodeURIComponent(sp.id)}`, sp))
+    );
 
-    return res.json({ success: true, product, products: db.products });
+    const reloaded = loadDatabase();
+    const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
+    const saved = savedProducts[savedProducts.length - 1];
+    const verified = reloaded.products.some(p => p.id === saved.id);
+    if (!verified) {
+      return res.status(500).json({ success: false, verified: false, error: "Database verification failed after saving product." });
+    }
+
+    return res.json({
+      success: true,
+      verified: true,
+      product: saved,
+      products: reloaded.products,
+      count: reloaded.products.length,
+      totalCount: reloaded.products.length,
+      publicCount,
+      timestamp: now
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.put("/api/db/products/:id", async (req, res) => {
+app.put(["/api/db/products/:id", "/api/d1/products/:id"], async (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
-    const { id } = req.params;
+    const id = String(req.params.id || "").trim();
     const update = req.body;
     const idx = db.products.findIndex(p => p.id === id);
-    if (idx >= 0) {
-      db.products[idx] = { ...db.products[idx], ...update };
-      const updatedP = db.products[idx];
-      saveDatabase(db);
-      
-      // Sync with Cloudflare D1
-      syncProductToD1(updatedP).catch(err => console.warn("D1 sync notice:", err));
-
-      syncToFirebaseRTDB("products", db.products).catch(e => console.warn(e));
-      return res.json({ success: true, product: db.products[idx] });
+    if (idx < 0) {
+      return res.status(404).json({ success: false, error: "Product not found" });
     }
-    return res.status(404).json({ success: false, error: "Product not found" });
+
+    const oldProduct = { ...db.products[idx] };
+    const now = new Date().toISOString();
+    const updatedP = { ...oldProduct, ...update, id, updatedAt: now };
+    db.products[idx] = updatedP;
+    saveDatabase(db);
+
+    if (CF_API_TOKEN) {
+      const d1Result = await syncProductToD1(updatedP);
+      if (!d1Result || d1Result.success === false) {
+        return res.status(500).json({
+          success: false,
+          verified: false,
+          error: `Cloudflare D1 update failed for "${id}": ${d1Result?.error || d1Result?.message || "unknown error"}`
+        });
+      }
+    }
+
+    const oldKeys = collectProductR2KeysServer(oldProduct);
+    const newKeys = new Set(collectProductR2KeysServer(updatedP));
+    const replacedKeys = oldKeys.filter(k => !newKeys.has(k));
+    const r2Cleanup = await deleteUnreferencedR2Files(replacedKeys, db, db.products);
+
+    await syncToFirebaseRTDB(`products/${encodeURIComponent(id)}`, updatedP).catch(() => {});
+
+    const reloaded = loadDatabase();
+    const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
+    return res.json({
+      success: true,
+      verified: true,
+      product: updatedP,
+      products: reloaded.products,
+      count: reloaded.products.length,
+      totalCount: reloaded.products.length,
+      publicCount,
+      ...r2Cleanup,
+      timestamp: now
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.delete("/api/db/products/:id", async (req, res) => {
+const handleServerProductDelete = async (req: express.Request, res: express.Response) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
+    const id = String(req.params.id || req.query.id || "").trim();
+    if (!id) {
+      return res.status(400).json({ success: false, error: "Product ID is required" });
+    }
+
     const db = loadDatabase();
-    const { id } = req.params;
+    const existingProduct = db.products.find(p => p.id === id);
+    const candidateR2Keys = existingProduct ? collectProductR2KeysServer(existingProduct) : [];
+
+    // Delete from Cloudflare D1 FIRST when configured and verify deletion succeeded
+    if (CF_API_TOKEN) {
+      const delRes = await queryCloudflareD1(`DELETE FROM products WHERE id = ?`, [id]);
+      if (!delRes || delRes.success === false) {
+        return res.status(500).json({
+          success: false,
+          verifiedDeleted: false,
+          error: `Cloudflare D1 deletion failed for "${id}": ${delRes?.error || delRes?.message || JSON.stringify(delRes?.errors || delRes)}`
+        });
+      }
+      const checkRes = await queryCloudflareD1(`SELECT id FROM products WHERE id = ?`, [id]);
+      const stillInD1 = checkRes?.result?.[0]?.results?.length > 0;
+      if (stillInD1) {
+        return res.status(500).json({
+          success: false,
+          verifiedDeleted: false,
+          error: `Product "${id}" still exists in Cloudflare D1 after delete attempt.`
+        });
+      }
+    }
+
+    // Remove from persistent local store + record tombstone
     db.products = db.products.filter(p => p.id !== id);
+    const deletedSet = new Set<string>(Array.isArray(db.deleted_product_ids) ? db.deleted_product_ids : []);
+    deletedSet.add(id);
+    db.deleted_product_ids = Array.from(deletedSet);
     saveDatabase(db);
-    queryCloudflareD1(`DELETE FROM products WHERE id = ?`, [id]).catch(e => console.warn(e));
-    syncToFirebaseRTDB("products", db.products).catch(e => console.warn(e));
-    return res.json({ success: true, products: db.products });
+
+    // Verify removal from disk
+    const reloaded = loadDatabase();
+    if (reloaded.products.some(p => p.id === id)) {
+      return res.status(500).json({
+        success: false,
+        verifiedDeleted: false,
+        error: `Product "${id}" still exists in database after delete attempt.`
+      });
+    }
+
+    // Delete unreferenced R2 files only (never delete shared files)
+    const r2Cleanup = await deleteUnreferencedR2Files(candidateR2Keys, reloaded, reloaded.products);
+
+    // Remove exact key from Firebase RTDB so all connected clients sync immediately
+    await deleteFromFirebaseRTDB(`products/${encodeURIComponent(id)}`);
+
+    const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
+    return res.json({
+      success: true,
+      deletedId: id,
+      existed: Boolean(existingProduct),
+      verifiedDeleted: true,
+      products: reloaded.products,
+      count: reloaded.products.length,
+      totalCount: reloaded.products.length,
+      publicCount,
+      ...r2Cleanup,
+      timestamp: new Date().toISOString()
+    });
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, verifiedDeleted: false, error: err.message });
   }
-});
+};
+
+app.delete(["/api/db/products/:id", "/api/d1/products/:id"], handleServerProductDelete);
+app.delete(["/api/db/products", "/api/d1/products"], handleServerProductDelete);
 
 // 2. ORDERS
 app.get("/api/db/orders", async (_req, res) => {
@@ -3046,7 +3388,7 @@ app.delete("/api/db/support/:id", async (req, res) => {
 // 6. MOCK TESTS & QUESTIONS PERSISTENCE
 const SERVER_ADMIN_EMAILS = new Set(["fdar77551@gmail.com", "shahzaibhusain6@gmail.com"]);
 function requireAdminIfIdentifiedServer(req: express.Request, res: express.Response): boolean {
-  const email = String(req.headers["x-user-email"] || req.body?.adminEmail || "").toLowerCase().trim();
+  const email = String(req.headers["x-user-email"] || req.headers["x-admin-email"] || req.body?.adminEmail || "").toLowerCase().trim();
   if (email && !SERVER_ADMIN_EMAILS.has(email)) {
     res.status(403).json({ success: false, error: "Unauthorized: Admin privileges required." });
     return false;
@@ -3067,13 +3409,34 @@ app.post("/api/db/mock-tests", async (req, res) => {
   if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
-    const rawTests = Array.isArray(req.body) ? req.body : req.body.tests || [];
-    db.mock_tests = rawTests.map((t: any) => {
-      const { questions: _, ...rest } = t || {};
-      return rest;
-    });
+    if (!Array.isArray(db.mock_tests)) db.mock_tests = [];
+    const body = req.body;
+    const incomingList = Array.isArray(body)
+      ? body
+      : Array.isArray(body?.tests)
+        ? body.tests
+        : body?.test && typeof body.test === "object"
+          ? [body.test]
+          : body && typeof body === "object" && body.id
+            ? [body]
+            : null;
+    if (!incomingList) {
+      return res.status(400).json({ success: false, error: "Invalid mock test payload. Expected test object or tests array." });
+    }
+    let upsertedCount = 0;
+    for (const raw of incomingList) {
+      if (!raw || typeof raw !== "object" || !raw.id) continue;
+      const { questions: _, ...rest } = raw;
+      const idx = db.mock_tests.findIndex((t: any) => t.id === rest.id);
+      if (idx > -1) {
+        db.mock_tests[idx] = { ...db.mock_tests[idx], ...rest };
+      } else {
+        db.mock_tests.unshift(rest);
+      }
+      upsertedCount++;
+    }
     saveDatabase(db);
-    return res.json({ success: true, count: db.mock_tests.length });
+    return res.json({ success: true, upsertedCount, count: db.mock_tests.length });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -3382,6 +3745,7 @@ app.get("/api/db/mock-questions", async (req, res) => {
 });
 
 app.post("/api/db/mock-questions", async (req, res) => {
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
     const { testId, questions } = req.body;
@@ -3392,6 +3756,399 @@ app.post("/api/db/mock-questions", async (req, res) => {
     db.mock_questions[testId] = questions;
     saveDatabase(db);
     return res.json({ success: true, testId, count: questions.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.put("/api/db/mock-questions/:testId/:questionNumber", async (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const testId = String(req.params.testId || "").trim();
+    const qNum = Number(req.params.questionNumber);
+    const list = (db.mock_questions && db.mock_questions[testId]) || [];
+    const idx = list.findIndex((q: any) => Number(q?.questionNumber) === qNum);
+    if (idx < 0) return res.status(404).json({ success: false, error: `Question ${qNum} not found in test ${testId}` });
+    const updatedQ = { ...list[idx], ...(req.body || {}), questionNumber: qNum };
+    list[idx] = updatedQ;
+    db.mock_questions[testId] = list;
+    saveDatabase(db);
+    return res.json({ success: true, testId, questionNumber: qNum, question: updatedQ, count: list.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/db/test-categories", (_req, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const db = loadDatabase();
+    const categories = Array.isArray((db as any).test_categories) ? (db as any).test_categories : [];
+    return res.json({ success: true, categories, count: categories.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const DEFAULT_FREE_TRIAL_SERVER_CONFIG = {
+  enabled: false,
+  selectedTestId: null as string | null,
+  promoTitle: "FREE NEET TRIAL TEST",
+  promoDescription: "Experience our real NTA-style NEET CBT examination platform with full timer, question palette, mark for review, and instant score analysis.",
+  badgeLabel: "FREE ACCESS",
+  ctaText: "START FREE TEST",
+  bannerImageUrl: "",
+  durationOverrideMinutes: null as number | null,
+  frequency: "once_per_session",
+  attemptPolicy: "unlimited",
+  autoDisabled: false,
+  warning: null as string | null
+};
+
+function getFreeTrialStateServer(db: DatabaseSchema) {
+  const config: any = { ...DEFAULT_FREE_TRIAL_SERVER_CONFIG, ...(db.free_trial_config || {}) };
+  let warning: string | null = config.warning || null;
+  let selectedTest: any = null;
+  let available = false;
+
+  if (config.selectedTestId) {
+    const tests = Array.isArray(db.mock_tests) ? db.mock_tests : [];
+    selectedTest = tests.find((t: any) => t.id === config.selectedTestId) || null;
+    if (!selectedTest) {
+      warning = `Selected free trial test ("${config.selectedTestId}") was deleted or not found. Popup automatically disabled.`;
+      if (config.enabled) {
+        config.enabled = false;
+        config.autoDisabled = true;
+        config.warning = warning;
+        db.free_trial_config = config;
+        saveDatabase(db);
+      }
+    } else if (selectedTest.status === "draft" || selectedTest.visibility === "draft" || selectedTest.visibility === "unlisted") {
+      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
+      if (config.enabled) {
+        config.enabled = false;
+        config.autoDisabled = true;
+        config.warning = warning;
+        db.free_trial_config = config;
+        saveDatabase(db);
+      }
+    } else {
+      const qs = (db.mock_questions && db.mock_questions[selectedTest.id]) || [];
+      if (qs.length === 0) {
+        warning = `Selected free trial test ("${selectedTest.title}") currently has 0 saved questions. Upload or attach questions before enabling.`;
+      } else {
+        selectedTest = { ...selectedTest, totalQuestions: qs.length || selectedTest.totalQuestions, questionsCount: qs.length };
+        warning = null;
+        if (config.enabled) {
+          available = true;
+          config.autoDisabled = false;
+          config.warning = null;
+        }
+      }
+    }
+  } else if (config.enabled) {
+    warning = "No test is selected for the Free Trial Popup. Popup automatically disabled.";
+    config.enabled = false;
+    config.autoDisabled = true;
+    config.warning = warning;
+  }
+
+  return { config: { ...config, warning }, test: selectedTest, available, warning };
+}
+
+app.put("/api/db/mock-tests/:id", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const id = String(req.params.id || "").trim();
+    const idx = (db.mock_tests || []).findIndex((t: any) => t.id === id);
+    if (idx < 0) return res.status(404).json({ success: false, error: "Mock test not found" });
+    const { questions: _, ...patch } = req.body || {};
+    const updated = { ...db.mock_tests[idx], ...patch, id, updatedAt: new Date().toISOString() };
+    db.mock_tests[idx] = updated;
+    saveDatabase(db);
+    getFreeTrialStateServer(db);
+    return res.json({ success: true, test: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete("/api/db/mock-tests/:id", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const id = String(req.params.id || "").trim();
+    db.mock_tests = (db.mock_tests || []).filter((t: any) => t.id !== id);
+    if (db.mock_questions && db.mock_questions[id]) {
+      delete db.mock_questions[id];
+    }
+    if (db.free_trial_config && db.free_trial_config.selectedTestId === id) {
+      db.free_trial_config = {
+        ...db.free_trial_config,
+        enabled: false,
+        autoDisabled: true,
+        warning: `Previously selected free trial test ("${id}") was deleted. Popup automatically disabled.`,
+        updatedAt: new Date().toISOString()
+      };
+    }
+    saveDatabase(db);
+    return res.json({ success: true, deletedId: id, verifiedDeleted: true, remainingCount: db.mock_tests.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/free-trial", (_req, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const db = loadDatabase();
+    return res.json({ success: true, ...getFreeTrialStateServer(db) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/free-trial", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const body = req.body || {};
+    const selectedTestId = body.selectedTestId ? String(body.selectedTestId).trim() : null;
+    let enabled = Boolean(body.enabled);
+    let warning: string | null = null;
+    let autoDisabled = false;
+
+    if (enabled && !selectedTestId) {
+      enabled = false;
+      autoDisabled = true;
+      warning = "Select a published mock test before enabling the Free Trial popup.";
+    } else if (selectedTestId) {
+      const t = (db.mock_tests || []).find((x: any) => x.id === selectedTestId);
+      if (!t) {
+        enabled = false;
+        autoDisabled = true;
+        warning = `Selected test "${selectedTestId}" does not exist. Popup kept disabled.`;
+      } else if (t.status === "draft" || t.visibility === "draft" || t.visibility === "unlisted") {
+        enabled = false;
+        autoDisabled = true;
+        warning = `Selected test "${t.title}" is unpublished/unlisted. Publish it first before enabling the Free Trial popup.`;
+      } else {
+        const qs = (db.mock_questions && db.mock_questions[t.id]) || [];
+        if (qs.length === 0) {
+          enabled = false;
+          autoDisabled = true;
+          warning = `Selected test "${t.title}" has 0 questions. Add questions before enabling the Free Trial popup.`;
+        }
+      }
+    }
+
+    const allowedFreq = new Set(["every_visit", "once_per_session", "once_per_day"]);
+    const allowedPolicy = new Set(["unlimited", "once_per_user", "once_per_day"]);
+    db.free_trial_config = {
+      ...DEFAULT_FREE_TRIAL_SERVER_CONFIG,
+      enabled,
+      selectedTestId,
+      promoTitle: String(body.promoTitle || DEFAULT_FREE_TRIAL_SERVER_CONFIG.promoTitle).slice(0, 120),
+      promoDescription: String(body.promoDescription || DEFAULT_FREE_TRIAL_SERVER_CONFIG.promoDescription).slice(0, 400),
+      badgeLabel: String(body.badgeLabel || DEFAULT_FREE_TRIAL_SERVER_CONFIG.badgeLabel).slice(0, 40),
+      ctaText: String(body.ctaText || DEFAULT_FREE_TRIAL_SERVER_CONFIG.ctaText).slice(0, 50),
+      bannerImageUrl: String(body.bannerImageUrl || DEFAULT_FREE_TRIAL_SERVER_CONFIG.bannerImageUrl).slice(0, 500),
+      durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
+      frequency: allowedFreq.has(body.frequency) ? body.frequency : "once_per_session",
+      attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : "unlimited",
+      autoDisabled,
+      warning,
+      updatedAt: new Date().toISOString(),
+      updatedBy: String(req.headers["x-user-email"] || "admin")
+    };
+    saveDatabase(db);
+    return res.json({ success: true, ...getFreeTrialStateServer(db) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/free-trial/authorize", (req, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const db = loadDatabase();
+    const { testId, userId, userEmail, userName } = req.body || {};
+    const requestedTestId = String(testId || "").trim();
+    const cleanEmail = String(userEmail || "").toLowerCase().trim();
+    const cleanUid = String(userId || "guest-trial-user").trim();
+
+    const state = getFreeTrialStateServer(db);
+    if (!state.config.enabled || !state.config.selectedTestId || !state.available || !state.test) {
+      return res.status(403).json({
+        success: false,
+        authorized: false,
+        error: state.warning || "Free trial test is currently unavailable."
+      });
+    }
+    if (requestedTestId !== state.config.selectedTestId) {
+      return res.status(403).json({
+        success: false,
+        authorized: false,
+        error: "Unauthorized: This test is not the active free trial test."
+      });
+    }
+
+    const attempts = Array.isArray(db.free_trial_attempts) ? db.free_trial_attempts : [];
+    const policy = state.config.attemptPolicy || "unlimited";
+    if (policy !== "unlimited") {
+      const matching = attempts.filter((a: any) => {
+        if (a.testId !== requestedTestId) return false;
+        const matchEmail = cleanEmail && String(a.userEmail || "").toLowerCase() === cleanEmail;
+        const matchUid = cleanUid && cleanUid !== "guest-trial-user" && a.userId === cleanUid;
+        return matchEmail || matchUid;
+      });
+      const submitted = matching.filter((a: any) => a.status === "submitted" || a.status === "timed_out");
+      if (policy === "once_per_user" && submitted.length > 0) {
+        return res.status(403).json({
+          success: false,
+          authorized: false,
+          alreadyAttempted: true,
+          error: "You have already completed this free trial test. Explore our full mock test series to practice more!"
+        });
+      }
+      if (policy === "once_per_day") {
+        const today = new Date().toISOString().slice(0, 10);
+        if (submitted.some((a: any) => String(a.submittedAt || a.startedAt || "").slice(0, 10) === today)) {
+          return res.status(403).json({
+            success: false,
+            authorized: false,
+            alreadyAttempted: true,
+            error: "Daily limit reached for this free trial test. Please come back tomorrow!"
+          });
+        }
+      }
+    }
+
+    const trialAttemptId = `trial-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const now = new Date().toISOString();
+    if (!Array.isArray(db.free_trial_attempts)) db.free_trial_attempts = [];
+    db.free_trial_attempts.unshift({
+      id: trialAttemptId,
+      testId: state.test.id,
+      testTitle: state.test.title,
+      userId: cleanUid,
+      userEmail: cleanEmail,
+      userName: String(userName || "NEET Aspirant"),
+      startedAt: now,
+      status: "in_progress"
+    });
+    saveDatabase(db);
+
+    const durationOverride = state.config.durationOverrideMinutes ? Number(state.config.durationOverrideMinutes) : null;
+    return res.json({
+      success: true,
+      authorized: true,
+      trialAttemptId,
+      durationOverrideMinutes: durationOverride,
+      test: {
+        ...state.test,
+        durationMinutes: durationOverride || state.test.durationMinutes || 180
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, authorized: false, error: err.message });
+  }
+});
+
+app.get("/api/free-trial/attempts", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const testId = String(req.query.testId || "").trim();
+    const list = Array.isArray(db.free_trial_attempts) ? db.free_trial_attempts : [];
+    const filtered = testId ? list.filter((a: any) => a.testId === testId) : list;
+    return res.json({ success: true, attempts: filtered, count: filtered.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/free-trial/attempts", (req, res) => {
+  setNoCacheHeaders(res);
+  try {
+    const db = loadDatabase();
+    const att = req.body || {};
+    if (!att.id || !att.testId) {
+      return res.status(400).json({ success: false, error: "id and testId required" });
+    }
+    if (!Array.isArray(db.free_trial_attempts)) db.free_trial_attempts = [];
+    const idx = db.free_trial_attempts.findIndex((a: any) => a.id === att.id);
+    if (idx < 0) {
+      const state = getFreeTrialStateServer(db);
+      if (att.testId !== state.config.selectedTestId) {
+        return res.status(403).json({ success: false, error: "Unauthorized trial attempt record" });
+      }
+      db.free_trial_attempts.unshift({ ...att, submittedAt: att.submittedAt || new Date().toISOString() });
+    } else {
+      db.free_trial_attempts[idx] = {
+        ...db.free_trial_attempts[idx],
+        ...att,
+        submittedAt: att.submittedAt || (att.status !== "in_progress" ? new Date().toISOString() : undefined)
+      };
+    }
+    saveDatabase(db);
+    return res.json({ success: true, count: db.free_trial_attempts.length });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/db/audit", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  try {
+    const db = loadDatabase();
+    const prods = Array.isArray(db.products) ? db.products : [];
+    const tests = Array.isArray(db.mock_tests) ? db.mock_tests : [];
+    const ft = getFreeTrialStateServer(db);
+    return res.json({
+      success: true,
+      platform: "nodejs_express",
+      databaseName: "store_database.json (local) / neetmbbsdoctorsstore (D1 on Cloudflare)",
+      databaseId: "daf5a141-af4a-4db6-b10d-ac3bbab28b72",
+      hasR2Bucket: Boolean(process.env.R2_ACCESS_KEY_ID || r2Client),
+      r2Bucket: "ncertify",
+      modules: {
+        products: { total: prods.length, public: prods.filter(isProductPubliclyVisible).length },
+        books: { total: prods.filter((p: any) => p.type === "book").length },
+        pdfs: { total: prods.filter((p: any) => p.type === "pdf").length },
+        mockTests: {
+          total: tests.length,
+          published: tests.filter((t: any) => t.status === "published" && t.visibility !== "draft" && t.visibility !== "unlisted").length
+        },
+        mockQuestionsTables: { rows: Object.keys(db.mock_questions || {}).length },
+        testCategories: { total: Array.isArray((db as any).test_categories) ? (db as any).test_categories.length : 0 },
+        orders: { total: (db.orders || []).length },
+        users: { total: (db.users || []).length },
+        banners: { total: (db.banners || []).length },
+        coupons: { total: (db.coupons || []).length },
+        reviews: { total: (db.reviews || []).length },
+        supportMessages: { total: (db.support_messages || []).length },
+        mockPurchases: { total: (db.mock_purchases || []).length },
+        paidAttempts: { total: 0 },
+        freeTrialAttempts: { total: (db.free_trial_attempts || []).length },
+        parser2Jobs: { total: Array.isArray((db as any).parser2_jobs) ? (db as any).parser2_jobs.length : 0 }
+      },
+      freeTrial: {
+        enabled: ft.config.enabled,
+        available: ft.available,
+        selectedTestId: ft.config.selectedTestId,
+        warning: ft.warning
+      },
+      timestamp: new Date().toISOString()
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -4361,13 +5118,10 @@ function getGeminiClient(customApiKey?: string): GoogleGenAI {
 }
 
 // Active, high-throughput Gemini models per @google/genai guidelines:
-// gemini-3.8-flash: Flagship recommended model with highest capacity, speed & STEM reasoning
-// gemini-flash-latest: Stable production model
+// gemini-4-hydrogen: Flagship recommended model with highest capacity, speed & STEM reasoning
 // gemini-3.1-flash-lite: Lightweight fast fallback model
 const GEMINI_MODELS_FALLBACK_CHAIN = [
-  "gemini-3.8-flash",
-  "gemini-flash-latest",
-  "gemini-4-argon",
+  "gemini-4-hydrogen",
   "gemini-3.1-flash-lite"
 ];
 
@@ -4833,7 +5587,7 @@ app.get("/api/ai/status", (_req, res) => {
   return res.json({
     success: true,
     configured: Boolean(process.env.GEMINI_API_KEY),
-    defaultModel: "gemini-3.8-flash",
+    defaultModel: "gemini-4-hydrogen",
     availableModels: GEMINI_MODELS_FALLBACK_CHAIN
   });
 });
@@ -6621,6 +7375,14 @@ app.use((err: any, _req: express.Request, res: express.Response, next: express.N
 
 // Start Server with Vite Middleware
 async function startServer() {
+  // Never let unmatched /api/* endpoints fall through to Vite SPA index.html (200 text/html)
+  app.use("/api", (req, res) => {
+    res.status(404).json({
+      success: false,
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+  });
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: {
