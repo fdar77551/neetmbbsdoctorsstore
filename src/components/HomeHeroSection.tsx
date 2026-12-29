@@ -49,7 +49,7 @@ export const HomeHeroSection: React.FC<HomeHeroSectionProps> = ({
 
             {/* Subtext description */}
             <p className="text-[10px] sm:text-xs md:text-sm text-slate-600 font-normal leading-tight sm:leading-relaxed line-clamp-2 sm:line-clamp-none max-w-xs sm:max-w-lg">
-              Explore NEET books, digital study material and exam-pattern mock tests — all in one place.
+              NEET MBBS Doctors offers CBT mock tests, chapter-wise &amp; full syllabus tests, short notes, PDF study materials, and NEET books in one place.
             </p>
 
             {/* Two Action Buttons */}

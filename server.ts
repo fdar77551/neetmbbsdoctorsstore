@@ -64,9 +64,14 @@ let CF_D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID || "daf5a141-af4a-
 let CF_D1_NAME = process.env.CLOUDFLARE_D1_NAME || "neetmbbsdoctorsstore";
 let CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_D1_TOKEN || "";
 
-// Telegram Configuration - Permanently active default bot token
+// Telegram Configuration
 let TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "7876878891:AAHR8rM7QGqF-yQk667T0-h5_P9Zz2_t69A";
-const TELEGRAM_ADMIN_CHAT_IDS = ["7004282468", "1318240288"];
+const TELEGRAM_ADMIN_CHAT_IDS = Array.from(new Set(
+  [
+    process.env.TELEGRAM_CHAT_ID || process.env.TELEGRAM_ADMIN_CHAT_ID_1 || "7004282468",
+    process.env.TELEGRAM_CHAT_ID_2 || process.env.TELEGRAM_ADMIN_CHAT_ID_2 || "1318240288"
+  ].map(s => String(s || "").trim()).filter(Boolean)
+));
 
 // Initialize Cloudflare R2 S3 Client
 let r2Client: S3Client | null = null;
@@ -3396,7 +3401,13 @@ app.delete("/api/db/support/:id", async (req, res) => {
 });
 
 // 6. MOCK TESTS & QUESTIONS PERSISTENCE
-const SERVER_ADMIN_EMAILS = new Set(["fdar77551@gmail.com", "shahzaibhusain6@gmail.com"]);
+const SERVER_ADMIN_EMAILS = new Set(
+  [
+    "fdar77551@gmail.com",
+    "shahzaibhusain6@gmail.com",
+    ...String(process.env.ADMIN_EMAIL || "").split(",").map(e => e.trim().toLowerCase()).filter(e => e.includes("@"))
+  ]
+);
 function requireAdminIfIdentifiedServer(req: express.Request, res: express.Response): boolean {
   const email = String(req.headers["x-user-email"] || req.headers["x-admin-email"] || req.body?.adminEmail || "").toLowerCase().trim();
   if (email && !SERVER_ADMIN_EMAILS.has(email)) {
@@ -3821,9 +3832,10 @@ const DEFAULT_FREE_TRIAL_SERVER_CONFIG = {
 const CANONICAL_SITE_SERVER = "https://neetmbbsdoctors.site";
 const DEFAULT_SEO_SERVER_CONFIG = {
   gscVerificationCode: "",
-  defaultTitle: "NEET MBBS Doctors – Mock Tests, Books & PDFs",
-  defaultDescription: "Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.",
-  defaultOgImage: `${CANONICAL_SITE_SERVER}/logo.svg`
+  defaultTitle: "NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes",
+  defaultDescription: "NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.",
+  defaultOgImage: `${CANONICAL_SITE_SERVER}/logo.svg`,
+  pages: {} as Record<string, { title?: string; description?: string; indexable?: boolean }>
 };
 
 function escapeXmlServer(s: string): string {
@@ -3896,12 +3908,14 @@ app.get("/robots.txt", (_req, res) => {
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
   res.setHeader("Cache-Control", "public, max-age=300");
   return res.send(
-    `# Robots.txt for NEET MBBS Doctors (${CANONICAL_SITE_SERVER})\nUser-agent: *\nAllow: /\nAllow: /mock-tests\nAllow: /pdfs\nAllow: /books\nAllow: /neet-pass\nAllow: /course\nAllow: /assets/\nAllow: /favicon.svg\nAllow: /logo.svg\nAllow: /api/r2/file/\n\nDisallow: /admin\nDisallow: /admin/\nDisallow: /login\nDisallow: /signup\nDisallow: /account\nDisallow: /profile\nDisallow: /orders\nDisallow: /wishlist\nDisallow: /cart\nDisallow: /checkout\nDisallow: /api/db/\nDisallow: /api/free-trial/authorize\nDisallow: /api/free-trial/attempts\nDisallow: /api/parser2/\nDisallow: /api/telegram/\nDisallow: /api/upload\nDisallow: /api/r2/upload\nDisallow: /api/r2/delete\n\nSitemap: ${CANONICAL_SITE_SERVER}/sitemap.xml\n`
+    `# Robots.txt for NEET MBBS Doctors (${CANONICAL_SITE_SERVER})\n# Allow public pages and rendering assets; block private, admin, account, and internal API routes.\n\nUser-agent: *\nAllow: /\nAllow: /mock-tests\nAllow: /pdfs\nAllow: /softcopy-pdf\nAllow: /notes\nAllow: /books\nAllow: /categories\nAllow: /neet-pass\nAllow: /course\nAllow: /assets/\nAllow: /favicon.svg\nAllow: /logo.svg\nAllow: /api/r2/file/\n\nDisallow: /admin\nDisallow: /admin/\nDisallow: /login\nDisallow: /signup\nDisallow: /account\nDisallow: /profile\nDisallow: /orders\nDisallow: /my-pdfs\nDisallow: /wishlist\nDisallow: /cart\nDisallow: /checkout\nDisallow: /mock-tests/cbt\nDisallow: /mock-tests/result\nDisallow: /api/db/\nDisallow: /api/free-trial/authorize\nDisallow: /api/free-trial/attempts\nDisallow: /api/parser2/\nDisallow: /api/telegram/\nDisallow: /api/upload\nDisallow: /api/r2/upload\nDisallow: /api/r2/delete\n\nSitemap: ${CANONICAL_SITE_SERVER}/sitemap.xml\n`
   );
 });
 
 app.get("/sitemap.xml", (_req, res) => {
   const db = loadDatabase();
+  const pagesCfg: Record<string, any> = ((db as any).seo_config && (db as any).seo_config.pages) || {};
+  const isIndexable = (k: string) => pagesCfg[k]?.indexable !== false;
   const today = new Date().toISOString().slice(0, 10);
   const seen = new Set<string>();
   const rows: string[] = [];
@@ -3913,19 +3927,27 @@ app.get("/sitemap.xml", (_req, res) => {
     rows.push(`  <url>\n    <loc>${escapeXmlServer(loc)}</loc>\n    <lastmod>${lm}</lastmod>\n    <changefreq>${cf}</changefreq>\n    <priority>${pr}</priority>\n  </url>`);
   };
   push("/", today, "daily", "1.0");
-  push("/mock-tests", today, "daily", "0.95");
-  push("/books", today, "daily", "0.9");
-  push("/pdfs", today, "daily", "0.9");
-  push("/neet-pass", today, "weekly", "0.85");
-  push("/course", today, "weekly", "0.85");
-  for (const t of db.mock_tests || []) {
-    if (!t?.id || /^__(TMP|AUDIT)/i.test(String(t.title || "")) || /^__(tmp|audit)/i.test(String(t.id))) continue;
-    if (t.status !== "published" || t.visibility === "draft" || t.visibility === "unlisted") continue;
-    push(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, "weekly", "0.78");
+  if (isIndexable("mock-tests")) push("/mock-tests", today, "daily", "0.95");
+  if (isIndexable("chapter-wise-tests")) push("/mock-tests?category=chapter_wise", today, "daily", "0.9");
+  if (isIndexable("full-subject-tests")) push("/mock-tests?category=full_subject", today, "weekly", "0.85");
+  if (isIndexable("full-syllabus-tests")) push("/mock-tests?category=full_syllabus", today, "daily", "0.9");
+  if (isIndexable("pdf-materials")) push("/pdfs", today, "daily", "0.9");
+  if (isIndexable("books")) push("/books", today, "daily", "0.9");
+  if (isIndexable("categories")) push("/categories", today, "weekly", "0.85");
+  if (isIndexable("neet-pass")) push("/neet-pass", today, "weekly", "0.8");
+  if (isIndexable("neet-full-course")) push("/course", today, "weekly", "0.85");
+  if (isIndexable("mock-tests")) {
+    for (const t of db.mock_tests || []) {
+      if (!t?.id || /^__(TMP|AUDIT)/i.test(String(t.title || "")) || /^__(tmp|audit)/i.test(String(t.id))) continue;
+      if (t.status !== "published" || t.visibility === "draft" || t.visibility === "unlisted") continue;
+      push(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, "weekly", "0.78");
+    }
   }
   for (const p of db.products || []) {
     if (!p?.id || !isProductPubliclyVisible(p)) continue;
-    push(`/?productId=${encodeURIComponent(p.id)}`, p.updatedAt || p.createdAt, "weekly", "0.7");
+    if (p.type === "pdf" && !isIndexable("pdf-materials")) continue;
+    if (p.type === "book" && !isIndexable("books")) continue;
+    push(`/?productId=${encodeURIComponent(p.id)}`, p.updatedAt || p.createdAt, "weekly", "0.72");
   }
   res.setHeader("Content-Type", "application/xml; charset=utf-8");
   res.setHeader("Cache-Control", "public, max-age=300");
@@ -3947,11 +3969,23 @@ app.post("/api/seo-config", (req, res) => {
   const rawTok = String(body.gscVerificationCode || "").trim();
   const m = rawTok.match(/content\s*=\s*["']([^"']+)["']/i);
   const cleanTok = (m ? m[1] : rawTok).replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 128);
+  const cleanPages: Record<string, { title?: string; description?: string; indexable?: boolean }> = {};
+  if (body.pages && typeof body.pages === "object") {
+    for (const [k, v] of Object.entries(body.pages as Record<string, any>)) {
+      if (!v || typeof v !== "object") continue;
+      const item: any = {};
+      if (typeof v.title === "string" && v.title.trim()) item.title = v.title.trim().slice(0, 100);
+      if (typeof v.description === "string" && v.description.trim()) item.description = v.description.trim().slice(0, 220);
+      if (typeof v.indexable === "boolean") item.indexable = v.indexable;
+      if (Object.keys(item).length > 0) cleanPages[k] = item;
+    }
+  }
   (db as any).seo_config = {
     gscVerificationCode: cleanTok,
     defaultTitle: String(body.defaultTitle || DEFAULT_SEO_SERVER_CONFIG.defaultTitle).trim().slice(0, 100),
     defaultDescription: String(body.defaultDescription || DEFAULT_SEO_SERVER_CONFIG.defaultDescription).trim().slice(0, 220),
     defaultOgImage: String(body.defaultOgImage || DEFAULT_SEO_SERVER_CONFIG.defaultOgImage).trim().slice(0, 400),
+    pages: cleanPages,
     updatedAt: new Date().toISOString()
   };
   saveDatabase(db);

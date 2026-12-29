@@ -153,6 +153,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
             className="w-full h-36 sm:h-40 object-contain rounded-lg transition-transform duration-200 group-hover:scale-103"
             referrerPolicy="no-referrer"
             loading="lazy"
+            decoding="async"
             onError={(e) => {
               const target = e.currentTarget;
               const currentSrc = target.src;

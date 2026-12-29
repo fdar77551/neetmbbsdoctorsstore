@@ -29,9 +29,10 @@ export const DEFAULT_FREE_TRIAL_CONFIG: FreeTrialConfig = {
 
 export const DEFAULT_SEO_CONFIG: SeoConfig = {
   gscVerificationCode: '',
-  defaultTitle: 'NEET MBBS Doctors – Mock Tests, Books & PDFs',
-  defaultDescription: 'Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.',
-  defaultOgImage: 'https://neetmbbsdoctors.site/logo.svg'
+  defaultTitle: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
+  defaultDescription: 'NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.',
+  defaultOgImage: 'https://neetmbbsdoctors.site/logo.svg',
+  pages: {}
 };
 
 const POPUP_SESSION_KEY = 'neetmbbs_free_trial_seen_session_v2';

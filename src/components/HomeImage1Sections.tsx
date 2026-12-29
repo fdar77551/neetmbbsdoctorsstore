@@ -196,6 +196,8 @@ const BookCoverThumbnail: React.FC<{ book: Product }> = ({ book }) => {
     <img
       src={resolvedUrl}
       alt={book.title}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-300"
       onError={(e) => {
@@ -244,6 +246,8 @@ const PdfCoverThumbnail: React.FC<{ pdf: Product }> = ({ pdf }) => {
     <img
       src={resolvedUrl}
       alt={pdf.title}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-300"
       onError={(e) => {

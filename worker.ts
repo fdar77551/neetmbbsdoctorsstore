@@ -43,11 +43,244 @@ export interface Env {
   ALLOW_SANDBOX_PAYMENTS?: string;
   VITE_GEMINI_API_KEY?: string;
   PARSER_BACKEND_URL?: string;
+  ADMIN_EMAIL?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
+  TELEGRAM_CHAT_ID_2?: string;
 }
 
 const R2_FALLBACK_BASE = 'https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev';
 const FIREBASE_RTDB_BASE = 'https://ncertify-neet-master-tests-default-rtdb.firebaseio.com';
-const ADMIN_EMAILS = new Set(['fdar77551@gmail.com', 'shahzaibhusain6@gmail.com']);
+const DEFAULT_ADMIN_EMAILS = ['fdar77551@gmail.com', 'shahzaibhusain6@gmail.com'];
+const ADMIN_EMAILS = new Set<string>(DEFAULT_ADMIN_EMAILS);
+
+function parseAdminEmails(raw?: string): Set<string> {
+  const result = new Set<string>(DEFAULT_ADMIN_EMAILS);
+  if (raw && typeof raw === 'string') {
+    for (const part of raw.split(',')) {
+      const normalized = part.trim().toLowerCase();
+      if (normalized && normalized.includes('@')) result.add(normalized);
+    }
+  }
+  return result;
+}
+
+function syncAdminEmailsFromEnv(env: Env): Set<string> {
+  const allowed = parseAdminEmails(env.ADMIN_EMAIL);
+  ADMIN_EMAILS.clear();
+  for (const e of allowed) ADMIN_EMAILS.add(e);
+  return allowed;
+}
+
+function getTelegramChatIds(env: Env): string[] {
+  const ids = [env.TELEGRAM_CHAT_ID, env.TELEGRAM_CHAT_ID_2]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
+  return Array.from(new Set(ids));
+}
+
+function escapeTelegramHtml(text: any): string {
+  if (text === undefined || text === null) return '';
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function resolveTelegramBotToken(env: Env, db: D1Database, overrideToken?: string): Promise<string> {
+  const override = String(overrideToken || '').trim();
+  if (override.length > 10) return override;
+  const envToken = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (envToken.length > 10) return envToken;
+  try {
+    const stored = await getStoreConfigJson(db, 'telegram_config');
+    const savedToken = String(stored?.botToken || '').trim();
+    if (savedToken.length > 10) return savedToken;
+  } catch {
+    // ignore config read failure
+  }
+  return '';
+}
+
+async function sendTelegramMessageWithFallback(
+  token: string,
+  chatId: string,
+  htmlText: string,
+  plainText: string
+): Promise<{ chatId: string; ok: boolean; fallback?: boolean; error?: string }> {
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: htmlText, parse_mode: 'HTML' })
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (data?.ok) return { chatId, ok: true };
+  } catch {
+    // fall through to plain text fallback
+  }
+
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: plainText })
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (data?.ok) return { chatId, ok: true, fallback: true };
+    return { chatId, ok: false, error: data?.description || `HTTP ${resp.status}` };
+  } catch (err: any) {
+    return { chatId, ok: false, error: err?.message || 'Network error' };
+  }
+}
+
+const workerSentTelegramOrderIds = new Set<string>();
+
+async function sendWorkerTelegramOrderNotification(
+  env: Env,
+  db: D1Database,
+  order: any,
+  customBotToken?: string
+) {
+  const token = await resolveTelegramBotToken(env, db, customBotToken);
+  if (!token) {
+    return {
+      success: false,
+      message: 'TELEGRAM_BOT_TOKEN secret is not configured in Cloudflare Worker.'
+    };
+  }
+  const chatIds = getTelegramChatIds(env);
+  if (chatIds.length === 0) {
+    return {
+      success: false,
+      message: 'No TELEGRAM_CHAT_ID configured in Cloudflare Worker vars.'
+    };
+  }
+
+  const orderId = String(order?.id || order?.orderId || order?.invoiceNumber || `ORD-${Date.now()}`).replace(/^#/, '');
+  if (!String(orderId).startsWith('TEST-') && workerSentTelegramOrderIds.has(orderId)) {
+    return { success: true, duplicate: true, orderId };
+  }
+
+  const rawCustomerName = order?.userName || order?.customer?.name || order?.shippingAddress?.fullName || 'Valued Customer';
+  const rawCustomerPhone = order?.shippingAddress?.phoneNumber || order?.customer?.contact || 'N/A';
+  let rawCustomerAddress = 'Digital Access / Instant PDF';
+  if (order?.shippingAddress) {
+    const a = order.shippingAddress;
+    const parts = [
+      a.addressLine1,
+      a.addressLine2,
+      a.district,
+      a.state ? `${a.state} - ${a.pincode || ''}` : a.pincode
+    ].filter(Boolean);
+    rawCustomerAddress = parts.join(', ') || 'Physical Delivery';
+  }
+
+  const items = Array.isArray(order?.items) ? order.items : [];
+  const rawProductNames = items.length > 0
+    ? items.map((i: any) => `${i.title || i.name} (x${i.quantity || 1})`).join(', ')
+    : (order?.productName || 'NEET Study Material');
+  const totalQuantity = items.length > 0
+    ? items.reduce((sum: number, i: any) => sum + (Number(i.quantity) || 1), 0)
+    : (Number(order?.quantity) || 1);
+  const totalPrice = order?.totalAmount || order?.price || order?.amount || 0;
+  const isCod = String(order?.paymentStatus || '').toLowerCase().includes('cod')
+    || String(order?.paymentStatus || '').toLowerCase().includes('cash');
+
+  const paymentStatusHtml = isCod
+    ? `💵 <b>Cash on Delivery (COD)</b> (₹${totalPrice} to collect)`
+    : `✅ <b>PAID Online</b> (${escapeTelegramHtml(order?.paymentId || 'Verified Online')})`;
+  const paymentStatusPlain = isCod
+    ? `Cash on Delivery (COD) - Collect ₹${totalPrice}`
+    : `PAID Online (${order?.paymentId || 'Verified Online'})`;
+
+  const htmlMessageText =
+`🛒 <b>NEW ORDER</b>
+👤 <b>Name:</b> ${escapeTelegramHtml(rawCustomerName)}
+📞 <b>Phone:</b> ${escapeTelegramHtml(rawCustomerPhone)}
+📍 <b>Address:</b> ${escapeTelegramHtml(rawCustomerAddress)}
+📦 <b>Product:</b> ${escapeTelegramHtml(rawProductNames)}
+🔢 <b>Quantity:</b> ${totalQuantity}
+💰 <b>Price:</b> ₹${totalPrice}
+💳 <b>Payment:</b> ${paymentStatusHtml}
+🆔 <b>Order ID:</b> #${escapeTelegramHtml(orderId)}`;
+
+  const plainTextMessage =
+`🛒 NEW ORDER
+👤 Name: ${rawCustomerName}
+📞 Phone: ${rawCustomerPhone}
+📍 Address: ${rawCustomerAddress}
+📦 Product: ${rawProductNames}
+🔢 Quantity: ${totalQuantity}
+💰 Price: ₹${totalPrice}
+💳 Payment: ${paymentStatusPlain}
+🆔 Order ID: #${orderId}`;
+
+  const results = [];
+  let anySuccess = false;
+  for (const chatId of chatIds) {
+    const r = await sendTelegramMessageWithFallback(token, chatId, htmlMessageText, plainTextMessage);
+    if (r.ok) anySuccess = true;
+    results.push(r);
+  }
+  if (anySuccess && !String(orderId).startsWith('TEST-')) {
+    workerSentTelegramOrderIds.add(orderId);
+  }
+  return { success: anySuccess, results, orderId };
+}
+
+async function sendWorkerTelegramAdminAlert(env: Env, db: D1Database, eventData: any) {
+  const token = await resolveTelegramBotToken(env, db);
+  if (!token) {
+    return { success: false, message: 'TELEGRAM_BOT_TOKEN secret is not configured in Cloudflare Worker.' };
+  }
+  const chatIds = getTelegramChatIds(env);
+  if (chatIds.length === 0) {
+    return { success: false, message: 'No TELEGRAM_CHAT_ID configured in Cloudflare Worker vars.' };
+  }
+
+  let icon = '📢';
+  let header = 'ADMIN ALERT';
+  if (eventData?.eventType === 'mock_test_purchase') {
+    icon = '📝';
+    header = 'MOCK TEST ENROLLED';
+  } else if (eventData?.eventType === 'mock_test_completed') {
+    icon = '🎯';
+    header = 'MOCK TEST SUBMITTED & EVALUATED';
+  } else if (eventData?.eventType === 'pdf_purchase') {
+    icon = '📑';
+    header = 'DIGITAL PDF UNLOCKED';
+  }
+
+  let extraLines = '';
+  let extraPlain = '';
+  if (eventData?.details && typeof eventData.details === 'object') {
+    for (const [k, v] of Object.entries(eventData.details)) {
+      if (v !== undefined && v !== null && v !== '') {
+        extraLines += `\n🔹 <b>${escapeTelegramHtml(k)}:</b> ${escapeTelegramHtml(String(v))}`;
+        extraPlain += `\n- ${k}: ${String(v)}`;
+      }
+    }
+  }
+
+  const timeStr = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+  const htmlMsg = `${icon} <b>${header}</b>
+👤 <b>Student:</b> ${escapeTelegramHtml(eventData?.studentName || 'Verified Aspirant')}
+📧 <b>Email:</b> ${escapeTelegramHtml(eventData?.studentEmail || 'N/A')}
+📚 <b>Subject / Item:</b> ${escapeTelegramHtml(eventData?.title || 'NEET Study Item')}${extraLines}
+⏰ <b>Time:</b> ${escapeTelegramHtml(timeStr)}`;
+
+  const plainMsg = `${icon} ${header}\nStudent: ${eventData?.studentName || 'Verified Aspirant'}\nEmail: ${eventData?.studentEmail || 'N/A'}\nItem: ${eventData?.title || ''}${extraPlain}\nTime: ${timeStr}`;
+
+  const results = [];
+  let anySuccess = false;
+  for (const chatId of chatIds) {
+    const r = await sendTelegramMessageWithFallback(token, chatId, htmlMsg, plainMsg);
+    if (r.ok) anySuccess = true;
+    results.push(r);
+  }
+  return { success: anySuccess, results };
+}
 
 const DEFAULT_TEST_CATEGORIES = [
   {
@@ -551,7 +784,15 @@ async function purgeWorkerProductCache(requestUrl: URL): Promise<void> {
       `${origin}/api/d1/products`,
       `${origin}/api/d1/products?scope=public`,
       `${origin}/sitemap.xml`,
-      `${origin}/api/db/audit`
+      `${origin}/robots.txt`,
+      `${origin}/api/db/audit`,
+      `${origin}/`,
+      `${origin}/mock-tests`,
+      `${origin}/books`,
+      `${origin}/pdfs`,
+      `${origin}/categories`,
+      `${origin}/neet-pass`,
+      `${origin}/course`
     ];
     await Promise.allSettled(urls.map(u => cache.delete(new Request(u))));
   } catch {}
@@ -1146,12 +1387,60 @@ const DEFAULT_FREE_TRIAL_WORKER_CONFIG = {
 };
 
 const CANONICAL_ORIGIN = 'https://neetmbbsdoctors.site';
-const DEFAULT_SEO_WORKER_CONFIG = {
+interface SeoPageOverrideWorker {
+  title?: string;
+  description?: string;
+  indexable?: boolean;
+}
+interface SeoWorkerConfig {
+  gscVerificationCode: string;
+  defaultTitle: string;
+  defaultDescription: string;
+  defaultOgImage: string;
+  pages?: Record<string, SeoPageOverrideWorker>;
+}
+const DEFAULT_SEO_WORKER_CONFIG: SeoWorkerConfig = {
   gscVerificationCode: '',
-  defaultTitle: 'NEET MBBS Doctors – Mock Tests, Books & PDFs',
-  defaultDescription: 'Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.',
-  defaultOgImage: `${CANONICAL_ORIGIN}/logo.svg`
+  defaultTitle: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
+  defaultDescription: 'NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.',
+  defaultOgImage: `${CANONICAL_ORIGIN}/logo.svg`,
+  pages: {}
 };
+
+function sanitizeSeoPagesMap(rawPages: any): Record<string, SeoPageOverrideWorker> {
+  const allowedKeys = new Set([
+    'home',
+    'mock-tests',
+    'chapter-wise-tests',
+    'full-subject-tests',
+    'full-syllabus-tests',
+    'pdf-materials',
+    'books',
+    'categories',
+    'neet-pass',
+    'neet-full-course'
+  ]);
+  const clean: Record<string, SeoPageOverrideWorker> = {};
+  if (!rawPages || typeof rawPages !== 'object') return clean;
+  for (const key of Object.keys(rawPages)) {
+    if (!allowedKeys.has(key)) continue;
+    const entry = rawPages[key];
+    if (!entry || typeof entry !== 'object') continue;
+    const item: SeoPageOverrideWorker = {};
+    if (typeof entry.title === 'string' && entry.title.trim()) item.title = entry.title.trim().slice(0, 100);
+    if (typeof entry.description === 'string' && entry.description.trim()) item.description = entry.description.trim().slice(0, 220);
+    if (typeof entry.indexable === 'boolean') item.indexable = entry.indexable;
+    if (Object.keys(item).length > 0) clean[key] = item;
+  }
+  return clean;
+}
+
+function toAbsoluteSeoUrl(raw?: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return `${CANONICAL_ORIGIN}/logo.svg`;
+  if (/^https?:\/\//i.test(s)) return s;
+  return `${CANONICAL_ORIGIN}${s.startsWith('/') ? s : `/${s}`}`;
+}
 
 function escapeXml(str: string): string {
   return String(str || '')
@@ -1186,11 +1475,16 @@ function isInternalTempTest(t: any): boolean {
 
 function buildRobotsTxt(): string {
   return `# Robots.txt for NEET MBBS Doctors (${CANONICAL_ORIGIN})
+# Allow public pages and rendering assets; block private, admin, account, and internal API routes.
+
 User-agent: *
 Allow: /
 Allow: /mock-tests
 Allow: /pdfs
+Allow: /softcopy-pdf
+Allow: /notes
 Allow: /books
+Allow: /categories
 Allow: /neet-pass
 Allow: /course
 Allow: /assets/
@@ -1205,9 +1499,12 @@ Disallow: /signup
 Disallow: /account
 Disallow: /profile
 Disallow: /orders
+Disallow: /my-pdfs
 Disallow: /wishlist
 Disallow: /cart
 Disallow: /checkout
+Disallow: /mock-tests/cbt
+Disallow: /mock-tests/result
 Disallow: /api/db/
 Disallow: /api/free-trial/authorize
 Disallow: /api/free-trial/attempts
@@ -1226,6 +1523,13 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
   const seen = new Set<string>();
   const entries: Array<{ loc: string; lastmod: string; changefreq: string; priority: string }> = [];
 
+  const storedSeo = await getStoreConfigJson(db, 'seo_config').catch(() => null);
+  const pagesCfg: Record<string, SeoPageOverrideWorker> =
+    storedSeo && typeof storedSeo === 'object' && storedSeo.pages && typeof storedSeo.pages === 'object'
+      ? storedSeo.pages
+      : {};
+  const isPageIndexable = (key: string) => pagesCfg[key]?.indexable !== false;
+
   const addEntry = (pathOrUrl: string, rawDate?: string, changefreq = 'weekly', priority = '0.8') => {
     const loc = pathOrUrl.startsWith('http') ? pathOrUrl : `${CANONICAL_ORIGIN}${pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`}`;
     if (seen.has(loc)) return;
@@ -1234,13 +1538,17 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
     entries.push({ loc, lastmod: parsedDate, changefreq, priority });
   };
 
-  // Core public routes
+  // Core canonical public routes (respecting Admin indexing controls)
   addEntry('/', today, 'daily', '1.0');
-  addEntry('/mock-tests', today, 'daily', '0.95');
-  addEntry('/books', today, 'daily', '0.9');
-  addEntry('/pdfs', today, 'daily', '0.9');
-  addEntry('/neet-pass', today, 'weekly', '0.85');
-  addEntry('/course', today, 'weekly', '0.85');
+  if (isPageIndexable('mock-tests')) addEntry('/mock-tests', today, 'daily', '0.95');
+  if (isPageIndexable('chapter-wise-tests')) addEntry('/mock-tests?category=chapter_wise', today, 'daily', '0.9');
+  if (isPageIndexable('full-subject-tests')) addEntry('/mock-tests?category=full_subject', today, 'weekly', '0.85');
+  if (isPageIndexable('full-syllabus-tests')) addEntry('/mock-tests?category=full_syllabus', today, 'daily', '0.9');
+  if (isPageIndexable('pdf-materials')) addEntry('/pdfs', today, 'daily', '0.9');
+  if (isPageIndexable('books')) addEntry('/books', today, 'daily', '0.9');
+  if (isPageIndexable('categories')) addEntry('/categories', today, 'weekly', '0.85');
+  if (isPageIndexable('neet-pass')) addEntry('/neet-pass', today, 'weekly', '0.8');
+  if (isPageIndexable('neet-full-course')) addEntry('/course', today, 'weekly', '0.85');
 
   try {
     const [products, tests, categories] = await Promise.all([
@@ -1251,23 +1559,25 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
 
     for (const c of categories) {
       if (c?.isVisible === false || !c?.slug) continue;
+      if (c.slug === 'chapter_wise' && !isPageIndexable('chapter-wise-tests')) continue;
+      if (c.slug === 'full_subject' && !isPageIndexable('full-subject-tests')) continue;
+      if (c.slug === 'full_syllabus' && !isPageIndexable('full-syllabus-tests')) continue;
       addEntry(`/mock-tests?category=${encodeURIComponent(c.slug)}`, c.updatedAt || c.createdAt, 'weekly', '0.8');
     }
 
-    for (const t of tests) {
-      if (!t?.id || isInternalTempTest(t)) continue;
-      if (t.status !== 'published' || t.visibility === 'draft' || t.visibility === 'unlisted') continue;
-      addEntry(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, 'weekly', '0.78');
+    if (isPageIndexable('mock-tests')) {
+      for (const t of tests) {
+        if (!t?.id || isInternalTempTest(t)) continue;
+        if (t.status !== 'published' || t.visibility === 'draft' || t.visibility === 'unlisted') continue;
+        addEntry(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, 'weekly', '0.78');
+      }
     }
 
-    const catSeen = new Set<string>();
     for (const p of products) {
       if (!p?.id || !isProductPubliclyVisible(p)) continue;
-      if (p.category && !catSeen.has(String(p.category))) {
-        catSeen.add(String(p.category));
-        addEntry(`/?category=${encodeURIComponent(String(p.category))}`, p.updatedAt || p.createdAt, 'weekly', '0.75');
-      }
-      addEntry(`/?productId=${encodeURIComponent(String(p.id))}`, p.updatedAt || p.createdAt, 'weekly', '0.7');
+      if (p.type === 'pdf' && !isPageIndexable('pdf-materials')) continue;
+      if (p.type === 'book' && !isPageIndexable('books')) continue;
+      addEntry(`/?productId=${encodeURIComponent(String(p.id))}`, p.updatedAt || p.createdAt, 'weekly', '0.72');
     }
   } catch (e) {
     console.warn('Sitemap dynamic fetch fallback:', e);
@@ -1283,56 +1593,254 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlsXml}\n</urlset>\n`;
 }
 
-function getSsrRouteSeo(pathname: string, defaults: typeof DEFAULT_SEO_WORKER_CONFIG) {
-  const clean = pathname.replace(/\/+$/, '') || '/';
-  const privatePrefixes = ['/admin', '/login', '/signup', '/account', '/profile', '/orders', '/wishlist', '/cart', '/checkout', '/mock-tests/cbt', '/mock-tests/result'];
-  const isPrivate = privatePrefixes.some((p) => clean === p || clean.startsWith(`${p}/`));
-  if (isPrivate) {
+async function getSsrRouteSeo(
+  urlObj: URL,
+  defaults: SeoWorkerConfig,
+  db?: D1Database
+) {
+  const clean = urlObj.pathname.replace(/\/+$/, '') || '/';
+  const pagesCfg = defaults.pages || {};
+  const privateTitles: Record<string, string> = {
+    '/login': 'Student Login – NEET MBBS Doctors',
+    '/signup': 'Student Sign Up – NEET MBBS Doctors',
+    '/admin': 'Admin Console – NEET MBBS Doctors',
+    '/account': 'My Account – NEET MBBS Doctors',
+    '/profile': 'My Profile – NEET MBBS Doctors',
+    '/orders': 'My Orders – NEET MBBS Doctors',
+    '/my-pdfs': 'My PDF Library – NEET MBBS Doctors',
+    '/wishlist': 'My Wishlist – NEET MBBS Doctors',
+    '/cart': 'Shopping Cart – NEET MBBS Doctors',
+    '/checkout': 'Checkout – NEET MBBS Doctors',
+    '/mock-tests/cbt': 'NEET CBT Exam Session – NEET MBBS Doctors',
+    '/mock-tests/result': 'Mock Test Scorecard – NEET MBBS Doctors'
+  };
+  const privatePrefixes = Object.keys(privateTitles);
+  const matchedPrivate = privatePrefixes.find((p) => clean === p || clean.startsWith(`${p}/`));
+  if (matchedPrivate) {
     return {
-      title: 'NEET MBBS Doctors',
-      description: defaults.defaultDescription,
+      title: privateTitles[matchedPrivate],
+      description: 'Private account page on NEET MBBS Doctors.',
       canonical: `${CANONICAL_ORIGIN}${clean}`,
       robots: 'noindex, nofollow',
-      ogImage: defaults.defaultOgImage,
-      breadcrumb: null as string | null
+      ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+      ogType: 'website',
+      breadcrumb: null as string | null,
+      extraGraph: [] as any[],
+      noscriptHeading: privateTitles[matchedPrivate]
     };
   }
-  const map: Record<string, { title: string; description: string; breadcrumb: string | null }> = {
-    '/': { title: defaults.defaultTitle, description: defaults.defaultDescription, breadcrumb: null },
+
+  const productId = urlObj.searchParams.get('productId');
+  if (productId && db) {
+    try {
+      const products = await getAllProductsFromD1(db, false);
+      const found = products.find((p: any) => String(p?.id) === productId && isProductPubliclyVisible(p));
+      if (found) {
+        const canonical = `${CANONICAL_ORIGIN}/?productId=${encodeURIComponent(String(found.id))}`;
+        const desc = String(
+          found.description ||
+            `${found.title} (${found.type === 'pdf' ? 'Digital PDF Study Material' : 'Physical NEET Book'}) on NEET MBBS Doctors.`
+        ).replace(/\s+/g, ' ').trim().slice(0, 160);
+        const img = toAbsoluteSeoUrl(found.coverImage || found.imageUrl || defaults.defaultOgImage);
+        return {
+          title: `${found.title} – NEET MBBS Doctors`,
+          description: desc,
+          canonical,
+          robots: 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+          ogImage: img,
+          ogType: 'product',
+          breadcrumb: String(found.title),
+          extraGraph: [
+            {
+              '@type': 'Product',
+              name: String(found.title),
+              description: desc,
+              image: [img],
+              sku: String(found.id),
+              brand: { '@type': 'Brand', name: 'NEET MBBS Doctors' },
+              category: String(found.category || (found.type === 'pdf' ? 'NEET PDF Notes' : 'NEET Books')),
+              offers: {
+                '@type': 'Offer',
+                url: canonical,
+                priceCurrency: 'INR',
+                price: String(Math.max(0, Number(found.price || 0))),
+                availability: found.inStock !== false ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock'
+              }
+            }
+          ],
+          noscriptHeading: String(found.title)
+        };
+      }
+    } catch {}
+  }
+
+  const testId = urlObj.searchParams.get('testId') || urlObj.searchParams.get('mockTest');
+  if (testId && db) {
+    try {
+      const tests = await getAllTestsFromD1(db);
+      const found = tests.find((t: any) => String(t?.id) === testId && !isInternalTempTest(t) && t.status === 'published' && t.visibility !== 'draft' && t.visibility !== 'unlisted');
+      if (found) {
+        const canonical = `${CANONICAL_ORIGIN}/mock-tests?testId=${encodeURIComponent(String(found.id))}`;
+        const desc = String(
+          found.description ||
+            `Attempt ${found.title} online in NTA-style CBT mode (${found.totalQuestions || 0} questions, ${found.durationMinutes || 0} mins, ${found.maxMarks || 0} marks).`
+        ).replace(/\s+/g, ' ').trim().slice(0, 160);
+        return {
+          title: `${found.title} – NEET CBT Mock Test | NEET MBBS Doctors`,
+          description: desc,
+          canonical,
+          robots: 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+          ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+          ogType: 'website',
+          breadcrumb: String(found.title),
+          extraGraph: [
+            {
+              '@type': 'LearningResource',
+              name: String(found.title),
+              description: desc,
+              url: canonical,
+              inLanguage: 'en-IN',
+              learningResourceType: 'Practice Test',
+              educationalLevel: 'NEET UG',
+              provider: {
+                '@type': 'EducationalOrganization',
+                name: 'NEET MBBS Doctors',
+                url: `${CANONICAL_ORIGIN}/`
+              }
+            }
+          ],
+          noscriptHeading: String(found.title)
+        };
+      }
+    } catch {}
+  }
+
+  const categoryParam = String(urlObj.searchParams.get('category') || '').toLowerCase();
+  if (clean === '/mock-tests' && categoryParam === 'chapter_wise') {
+    const ov = pagesCfg['chapter-wise-tests'];
+    return {
+      title: ov?.title || 'NEET Chapter-wise Mock Tests – Physics, Chemistry & Biology',
+      description: ov?.description || 'Master NCERT chapter by chapter with focused NEET UG Physics, Chemistry, and Biology chapter-wise CBT mock tests and instant evaluation.',
+      canonical: `${CANONICAL_ORIGIN}/mock-tests?category=chapter_wise`,
+      robots: ov?.indexable === false ? 'noindex, follow' : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+      ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+      ogType: 'website',
+      breadcrumb: 'Chapter-wise Tests',
+      extraGraph: [],
+      noscriptHeading: 'NEET Chapter-wise Mock Tests – Physics, Chemistry & Biology'
+    };
+  }
+  if (clean === '/mock-tests' && categoryParam === 'full_subject') {
+    const ov = pagesCfg['full-subject-tests'];
+    return {
+      title: ov?.title || 'NEET Full Subject Mock Tests – Physics, Chemistry & Biology',
+      description: ov?.description || 'Evaluate complete subject readiness with full-length Physics, Chemistry, and Biology NEET mock tests built around NCERT concepts.',
+      canonical: `${CANONICAL_ORIGIN}/mock-tests?category=full_subject`,
+      robots: ov?.indexable === false ? 'noindex, follow' : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+      ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+      ogType: 'website',
+      breadcrumb: 'Full Subject Tests',
+      extraGraph: [],
+      noscriptHeading: 'NEET Full Subject Mock Tests – Physics, Chemistry & Biology'
+    };
+  }
+  if (clean === '/mock-tests' && categoryParam === 'full_syllabus') {
+    const ov = pagesCfg['full-syllabus-tests'];
+    return {
+      title: ov?.title || 'NEET Full Syllabus Mock Tests – Practice Online',
+      description: ov?.description || 'Practice 720-mark full syllabus NEET UG CBT mock tests under exam conditions with detailed accuracy, time tracking, and scorecards.',
+      canonical: `${CANONICAL_ORIGIN}/mock-tests?category=full_syllabus`,
+      robots: ov?.indexable === false ? 'noindex, follow' : 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+      ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+      ogType: 'website',
+      breadcrumb: 'Full Syllabus Tests',
+      extraGraph: [],
+      noscriptHeading: 'NEET Full Syllabus Mock Tests – Practice Online'
+    };
+  }
+
+  const map: Record<string, { key: string; title: string; description: string; canonicalPath: string; breadcrumb: string | null }> = {
+    '/': {
+      key: 'home',
+      title: defaults.defaultTitle,
+      description: defaults.defaultDescription,
+      canonicalPath: '/',
+      breadcrumb: null
+    },
     '/mock-tests': {
-      title: 'NEET CBT Mock Tests – Timed Online Practice',
-      description: 'Attempt realistic NTA-style NEET UG CBT mock tests with live timer, question palette, negative marking, and instant score analysis.',
+      key: 'mock-tests',
+      title: 'NEET CBT Mock Tests – Online NEET Practice Tests | NEET MBBS Doctors',
+      description: 'Attempt realistic NTA-pattern NEET UG CBT mock tests online with a live timer, question palette, negative marking, and instant score analysis.',
+      canonicalPath: '/mock-tests',
       breadcrumb: 'Mock Tests'
     },
     '/pdfs': {
-      title: 'NEET PDF Study Notes & Solved PYQs – Instant Access',
-      description: 'Explore high-yield NEET Biology, Physics, and Chemistry PDF notes, formula sheets, and solved previous year papers.',
-      breadcrumb: 'PDF Notes'
+      key: 'pdf-materials',
+      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
+      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
+      canonicalPath: '/pdfs',
+      breadcrumb: 'PDF Materials'
+    },
+    '/softcopy-pdf': {
+      key: 'pdf-materials',
+      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
+      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
+      canonicalPath: '/pdfs',
+      breadcrumb: 'PDF Materials'
+    },
+    '/notes': {
+      key: 'pdf-materials',
+      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
+      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
+      canonicalPath: '/pdfs',
+      breadcrumb: 'Short Notes'
     },
     '/books': {
-      title: 'NEET Books & Study Material Catalog',
-      description: 'Browse NCERT-aligned NEET UG modules, physical hardcopy books, question banks, and digital PDF notes.',
-      breadcrumb: 'Books'
+      key: 'books',
+      title: 'NEET Books & Study Products – NEET MBBS Doctors',
+      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
+      canonicalPath: '/books',
+      breadcrumb: 'Physical Books'
+    },
+    '/categories': {
+      key: 'categories',
+      title: 'NEET Study Resources & Test Categories',
+      description: 'Explore organized NEET UG preparation categories including chapter-wise tests, full subject tests, full syllabus mocks, books, and PDF notes.',
+      canonicalPath: '/categories',
+      breadcrumb: 'Categories'
     },
     '/neet-pass': {
-      title: 'NEET Digital Study Pass & PDF Downloads',
-      description: 'Unlock downloadable NEET PDF study material and high-yield NCERT revision notes prepared for medical aspirants.',
-      breadcrumb: 'Digital Pass'
+      key: 'neet-pass',
+      title: 'NEET Study Resources & Test Categories',
+      description: 'Explore downloadable NEET PDF study resources, high-yield NCERT short notes, and organized revision materials on NEET MBBS Doctors.',
+      canonicalPath: '/neet-pass',
+      breadcrumb: 'Study Pass'
     },
     '/course': {
-      title: 'NEET Class 11 & 12 Foundation Course',
-      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation resources.',
+      key: 'neet-full-course',
+      title: 'NEET Class 11 & 12 Foundation Course – NEET MBBS Doctors',
+      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation resources designed for medical aspirants.',
+      canonicalPath: '/course',
       breadcrumb: 'Full Course'
     }
   };
   const matched = map[clean] || map['/'];
+  const ov = pagesCfg[matched.key];
+  const title = ov?.title?.trim() || matched.title;
+  const description = ov?.description?.trim() || matched.description;
+  const indexable = matched.key === 'home' ? true : ov?.indexable !== false;
   return {
-    title: matched.title,
-    description: matched.description,
-    canonical: `${CANONICAL_ORIGIN}${map[clean] ? clean : '/'}`,
-    robots: 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
-    ogImage: defaults.defaultOgImage,
-    breadcrumb: matched.breadcrumb
+    title,
+    description,
+    canonical: `${CANONICAL_ORIGIN}${matched.canonicalPath}`,
+    robots: indexable
+      ? 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1'
+      : 'noindex, follow',
+    ogImage: toAbsoluteSeoUrl(defaults.defaultOgImage),
+    ogType: 'website',
+    breadcrumb: matched.breadcrumb,
+    extraGraph: [] as any[],
+    noscriptHeading: title
   };
 }
 
@@ -1516,6 +2024,7 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+    syncAdminEmailsFromEnv(env);
     const url = new URL(request.url);
     const pathname = url.pathname;
     const hostname = url.hostname.toLowerCase();
@@ -1597,6 +2106,9 @@ export default {
         database_id: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
         r2_bucket: 'ncertify',
         razorpayConfigured: Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET),
+        telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+        telegramChatCount: getTelegramChatIds(env).length,
+        adminEmailsConfigured: parseAdminEmails(env.ADMIN_EMAIL).size,
         timestamp: new Date().toISOString()
       });
     }
@@ -1607,7 +2119,9 @@ export default {
         r2PublicDevUrl: R2_FALLBACK_BASE,
         platform: 'cloudflare_workers',
         hasD1: Boolean(env.DB),
-        hasR2Bucket: Boolean(env.R2_BUCKET)
+        hasR2Bucket: Boolean(env.R2_BUCKET),
+        telegramAdminChatIds: getTelegramChatIds(env),
+        isTelegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN)
       });
     }
 
@@ -1667,6 +2181,120 @@ export default {
       try {
       const db = env.DB;
       await ensureD1Tables(db);
+
+      // -------------------------------------------------------------
+      // TELEGRAM NOTIFICATION ROUTES (Native Cloudflare Worker)
+      // -------------------------------------------------------------
+      if (pathname === '/api/telegram/notify-order' && request.method === 'POST') {
+        try {
+          const body: any = await request.json().catch(() => ({}));
+          if (!body?.order) return jsonResponse({ success: false, error: 'Order object is required' }, 400);
+          const callerEmail = String(request.headers.get('x-user-email') || '').toLowerCase().trim();
+          const allowOverride = Boolean(callerEmail && ADMIN_EMAILS.has(callerEmail));
+          const result = await sendWorkerTelegramOrderNotification(
+            env,
+            db,
+            body.order,
+            allowOverride ? body.botToken : undefined
+          );
+          return jsonResponse(result, result.success ? 200 : 503);
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message || 'Telegram notification failed' }, 500);
+        }
+      }
+
+      if (pathname === '/api/telegram/notify-event' && request.method === 'POST') {
+        try {
+          const body: any = await request.json().catch(() => ({}));
+          const result = await sendWorkerTelegramAdminAlert(env, db, body || {});
+          return jsonResponse(result, result.success ? 200 : 503);
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message || 'Telegram alert failed' }, 500);
+        }
+      }
+
+      if (pathname === '/api/telegram/test' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const auth = isAdminAuthorized(request, body);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+        const token = await resolveTelegramBotToken(env, db, body?.token);
+        if (!token) {
+          return jsonResponse({
+            success: false,
+            message: 'No Telegram Bot Token configured. Run: npx wrangler secret put TELEGRAM_BOT_TOKEN'
+          }, 400);
+        }
+        const testOrder = {
+          id: `TEST-${Math.floor(1000 + Math.random() * 9000)}`,
+          userName: 'Test Aspirant (Cloudflare Worker)',
+          customer: { contact: '+91 9876543210' },
+          shippingAddress: {
+            fullName: 'Test Aspirant',
+            phoneNumber: '9876543210',
+            addressLine1: 'Cloudflare Worker Health Test',
+            district: 'Srinagar',
+            state: 'Jammu and Kashmir',
+            pincode: '190001'
+          },
+          items: [{ title: 'NEET UG Biology Complete Handbook', quantity: 1, price: 399 }],
+          totalAmount: 399,
+          paymentStatus: 'Test Verified',
+          paymentId: 'pay_test_worker'
+        };
+        const result = await sendWorkerTelegramOrderNotification(env, db, testOrder, token);
+        return jsonResponse({
+          success: result.success,
+          message: result.success
+            ? 'Test message dispatched to Telegram admin chat IDs'
+            : (result.message || 'Failed to deliver Telegram message to any chat ID'),
+          details: result
+        }, result.success ? 200 : 502);
+      }
+
+      if (pathname === '/api/telegram/config' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const auth = isAdminAuthorized(request, body);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+        if (typeof body?.botToken !== 'string') {
+          return jsonResponse({ success: false, error: 'Invalid botToken' }, 400);
+        }
+        const trimmed = body.botToken.trim();
+        await setStoreConfigJson(db, 'telegram_config', {
+          botToken: trimmed,
+          updatedAt: new Date().toISOString()
+        });
+        return jsonResponse({
+          success: true,
+          message: trimmed ? 'Telegram Bot Token saved' : 'Telegram Bot Token override cleared',
+          isConfigured: Boolean(trimmed || env.TELEGRAM_BOT_TOKEN)
+        });
+      }
+
+      if (pathname === '/api/telegram/send-batch-invoices' && request.method === 'POST') {
+        const proxyReq = request.clone();
+        const body: any = await request.json().catch(() => ({}));
+        const auth = isAdminAuthorized(request, body);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+        const proxiedBatch = await proxyToParserBackend(proxyReq, url, env);
+        if (proxiedBatch) return proxiedBatch;
+        const token = await resolveTelegramBotToken(env, db, body?.token);
+        if (!token) {
+          return jsonResponse({ success: false, error: 'TELEGRAM_BOT_TOKEN secret is not configured' }, 400);
+        }
+        const chatIds = getTelegramChatIds(env);
+        const targetOrders = Array.isArray(body?.orders) ? body.orders : [];
+        const totalRevenue = targetOrders.reduce((sum: number, o: any) => sum + Number(o?.totalAmount || o?.price || 0), 0);
+        const msg = body?.caption || `📦 <b>BATCH INVOICES SUMMARY (${targetOrders.length} ORDERS)</b>\n💰 <b>Total Revenue:</b> Rs. ${totalRevenue}`;
+        const results = [];
+        for (const chatId of chatIds) {
+          results.push(await sendTelegramMessageWithFallback(token, chatId, msg, msg.replace(/<[^>]+>/g, '')));
+        }
+        return jsonResponse({
+          success: results.some((r) => r.ok),
+          results,
+          message: 'Summary dispatched via Worker (attach PARSER_BACKEND_URL for combined PDF attachments).'
+        });
+      }
 
       // -------------------------------------------------------------
       // PAYMENT ROUTES (/api/payment/create-order, /api/payment/verify)
@@ -3259,11 +3887,13 @@ export default {
             defaultTitle: String(body.defaultTitle || DEFAULT_SEO_WORKER_CONFIG.defaultTitle).trim().slice(0, 100),
             defaultDescription: String(body.defaultDescription || DEFAULT_SEO_WORKER_CONFIG.defaultDescription).trim().slice(0, 220),
             defaultOgImage: String(body.defaultOgImage || DEFAULT_SEO_WORKER_CONFIG.defaultOgImage).trim().slice(0, 400),
+            pages: sanitizeSeoPagesMap(body.pages),
             updatedAt: new Date().toISOString(),
             updatedBy: auth.email || 'admin'
           };
           await setStoreConfigJson(db, 'seo_config', saved);
           await putRtdbJson('config/seo_config', saved).catch(() => {});
+          await purgeWorkerProductCache(url).catch(() => {});
           return jsonResponse({ success: true, config: saved });
         }
       }
@@ -3801,7 +4431,7 @@ export default {
         }
       } catch {}
 
-      const seo = getSsrRouteSeo(pathname, seoDefaults);
+      const seo = await getSsrRouteSeo(url, seoDefaults, env.DB);
       let html = await res.text();
       html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(seo.title)}</title>`);
       html = html.replace(
@@ -3817,6 +4447,10 @@ export default {
         `<link rel="canonical" href="${escapeHtmlAttr(seo.canonical)}" />`
       );
       html = html.replace(
+        /<meta\s+property="og:type"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:type" content="${escapeHtmlAttr(seo.ogType || 'website')}" />`
+      );
+      html = html.replace(
         /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
         `<meta property="og:title" content="${escapeHtmlAttr(seo.title)}" />`
       );
@@ -3829,12 +4463,26 @@ export default {
         `<meta property="og:url" content="${escapeHtmlAttr(seo.canonical)}" />`
       );
       html = html.replace(
+        /<meta\s+property="og:image"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:image" content="${escapeHtmlAttr(seo.ogImage)}" />`
+      );
+      html = html.replace(
         /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
         `<meta name="twitter:title" content="${escapeHtmlAttr(seo.title)}" />`
       );
       html = html.replace(
         /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
         `<meta name="twitter:description" content="${escapeHtmlAttr(seo.description)}" />`
+      );
+      html = html.replace(
+        /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="twitter:image" content="${escapeHtmlAttr(seo.ogImage)}" />`
+      );
+
+      // Update noscript fallback heading & description for non-JS crawlers
+      html = html.replace(
+        /<h1>[\s\S]*?<\/h1>\s*<p>[\s\S]*?<\/p>/i,
+        `<h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>`
       );
 
       const safeGsc = extractSafeGscToken(seoDefaults.gscVerificationCode || '');
@@ -3845,32 +4493,45 @@ export default {
         );
       }
 
-      if (seo.breadcrumb && !seo.robots.startsWith('noindex')) {
-        const ld = {
-          '@context': 'https://schema.org',
-          '@graph': [
-            {
-              '@type': 'WebSite',
-              '@id': `${CANONICAL_ORIGIN}/#website`,
-              url: `${CANONICAL_ORIGIN}/`,
-              name: 'NEET MBBS Doctors'
+      if (!seo.robots.startsWith('noindex')) {
+        const graph: any[] = [
+          {
+            '@type': 'WebSite',
+            '@id': `${CANONICAL_ORIGIN}/#website`,
+            url: `${CANONICAL_ORIGIN}/`,
+            name: 'NEET MBBS Doctors',
+            inLanguage: 'en-IN',
+            description: seoDefaults.defaultDescription
+          },
+          {
+            '@type': 'EducationalOrganization',
+            '@id': `${CANONICAL_ORIGIN}/#organization`,
+            name: 'NEET MBBS Doctors',
+            url: `${CANONICAL_ORIGIN}/`,
+            logo: {
+              '@type': 'ImageObject',
+              url: `${CANONICAL_ORIGIN}/logo.svg`
             },
-            {
-              '@type': 'EducationalOrganization',
-              '@id': `${CANONICAL_ORIGIN}/#organization`,
-              name: 'NEET MBBS Doctors',
-              url: `${CANONICAL_ORIGIN}/`,
-              logo: `${CANONICAL_ORIGIN}/logo.svg`
-            },
-            {
-              '@type': 'BreadcrumbList',
-              itemListElement: [
-                { '@type': 'ListItem', position: 1, name: 'Home', item: `${CANONICAL_ORIGIN}/` },
-                { '@type': 'ListItem', position: 2, name: seo.breadcrumb, item: seo.canonical }
-              ]
-            }
-          ]
-        };
+            sameAs: [
+              'https://t.me/neetmbbsdoctors',
+              'https://youtube.com/@neetmbbsdoctors',
+              'https://instagram.com/neetmbbsdoctors'
+            ]
+          }
+        ];
+        if (seo.breadcrumb) {
+          graph.push({
+            '@type': 'BreadcrumbList',
+            itemListElement: [
+              { '@type': 'ListItem', position: 1, name: 'Home', item: `${CANONICAL_ORIGIN}/` },
+              { '@type': 'ListItem', position: 2, name: seo.breadcrumb, item: seo.canonical }
+            ]
+          });
+        }
+        if (Array.isArray(seo.extraGraph) && seo.extraGraph.length > 0) {
+          graph.push(...seo.extraGraph);
+        }
+        const ld = { '@context': 'https://schema.org', '@graph': graph };
         html = html.replace(
           /<script\s+type="application\/ld\+json"\s+id="dynamic-seo-jsonld">[\s\S]*?<\/script>/i,
           `<script type="application/ld+json" id="dynamic-seo-jsonld">${JSON.stringify(ld).replace(/</g, '\\u003c')}</script>`

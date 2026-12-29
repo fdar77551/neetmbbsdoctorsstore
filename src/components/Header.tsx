@@ -122,7 +122,7 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={() => {
               if (onSelectFormat) onSelectFormat('book');
-              if (onNavigate) onNavigate('format-listing');
+              else if (onNavigate) onNavigate('format-listing');
             }}
             className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
           >
@@ -133,7 +133,7 @@ export const Header: React.FC<HeaderProps> = ({
             type="button"
             onClick={() => {
               if (onSelectFormat) onSelectFormat('pdf');
-              if (onNavigate) onNavigate('format-listing');
+              else if (onNavigate) onNavigate('format-listing');
             }}
             className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
           >

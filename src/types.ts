@@ -668,11 +668,18 @@ export interface FreeTrialConfig {
   updatedBy?: string;
 }
 
+export interface SeoPageOverride {
+  title?: string;
+  description?: string;
+  indexable?: boolean;
+}
+
 export interface SeoConfig {
   gscVerificationCode: string;
   defaultTitle: string;
   defaultDescription: string;
   defaultOgImage: string;
+  pages?: Record<string, SeoPageOverride>;
   updatedAt?: string;
   updatedBy?: string;
 }

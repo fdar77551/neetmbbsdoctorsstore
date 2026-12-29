@@ -5,7 +5,10 @@ User-agent: *
 Allow: /
 Allow: /mock-tests
 Allow: /pdfs
+Allow: /softcopy-pdf
+Allow: /notes
 Allow: /books
+Allow: /categories
 Allow: /neet-pass
 Allow: /course
 Allow: /assets/
@@ -20,9 +23,12 @@ Disallow: /signup
 Disallow: /account
 Disallow: /profile
 Disallow: /orders
+Disallow: /my-pdfs
 Disallow: /wishlist
 Disallow: /cart
 Disallow: /checkout
+Disallow: /mock-tests/cbt
+Disallow: /mock-tests/result
 Disallow: /api/db/
 Disallow: /api/free-trial/authorize
 Disallow: /api/free-trial/attempts

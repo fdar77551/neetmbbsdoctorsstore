@@ -22,5 +22,14 @@
       "binding": "R2_BUCKET",
       "bucket_name": "ncertify"
     }
-  ]
+  ],
+  "vars": {
+    "ADMIN_EMAIL": "fdar77551@gmail.com,shahzaibhusain6@gmail.com",
+    "TELEGRAM_CHAT_ID": "7004282468",
+    "TELEGRAM_CHAT_ID_2": "1318240288"
+    // Do NOT put TELEGRAM_BOT_TOKEN here in plaintext.
+    // Set it as an encrypted Worker secret instead:
+    //   npx wrangler secret put TELEGRAM_BOT_TOKEN
+    // Existing Cloudflare Worker secrets are preserved on `npx wrangler deploy`.
+  }
 }

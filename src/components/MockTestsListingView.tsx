@@ -228,6 +228,9 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
   const [pageView, setPageView] = useState<MockTestPageView>(() => {
     if (initialPageView) return initialPageView;
     if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const catParam = params.get('category');
+      if (catParam) return catParam;
       const rawHash = window.location.hash;
       const hash = rawHash.toLowerCase();
       if (hash.startsWith('#cat:')) {
@@ -244,6 +247,15 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
     }
     return 'portal';
   });
+
+  useEffect(() => {
+    const onSelectCat = (e: Event) => {
+      const cat = (e as CustomEvent<{ category?: string }>).detail?.category;
+      if (cat) setPageView(cat);
+    };
+    window.addEventListener('neetmbbs_select_mock_category', onSelectCat);
+    return () => window.removeEventListener('neetmbbs_select_mock_category', onSelectCat);
+  }, []);
 
   // Chapter Wise Sub-Navigation: Subject & Chapter
   const [chapterSubject, setChapterSubject] = useState<MockSubject>('Physics');

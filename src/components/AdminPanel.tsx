@@ -117,6 +117,7 @@ import { AdminReviewManager } from './AdminReviewManager';
 import { AdminDeleteConfirmModal } from './AdminDeleteConfirmModal';
 import { AdminTestCategoriesManager } from './AdminTestCategoriesManager';
 import { AdminFreeTrialManager } from './AdminFreeTrialManager';
+import { AdminSeoManager } from './AdminSeoManager';
 import { FULL_FIRESTORE_RULES, FULL_REALTIME_DATABASE_RULES } from '../lib/firebaseRulesContent';
 import { getStoredMockTests, saveStoredMockTests, saveStoredMockQuestions } from '../lib/mockTestData';
 import { Parser2Dashboard } from './parser2/Parser2Dashboard';
@@ -138,7 +139,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   onOpenPdfReader,
   adminEmail
 }) => {
-  const [adminTab, setAdminTab] = useState<'products' | 'mock-tests' | 'test-categories' | 'free-trial' | 'parser-2' | 'banners' | 'orders' | 'order-search' | 'support' | 'users' | 'store-settings' | 'storage' | 'neet-passes' | 'full-course' | 'coupons' | 'reviews'>('products');
+  const [adminTab, setAdminTab] = useState<'products' | 'mock-tests' | 'test-categories' | 'free-trial' | 'seo' | 'parser-2' | 'banners' | 'orders' | 'order-search' | 'support' | 'users' | 'store-settings' | 'storage' | 'neet-passes' | 'full-course' | 'coupons' | 'reviews'>('products');
   const [orderSubTab, setOrderSubTab] = useState<OrderStatus>('new');
   
   // Store & Support Configuration State
@@ -2233,6 +2234,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           🎁 Free Trial
         </button>
         <button
+          onClick={() => setAdminTab('seo')}
+          className={`px-3 min-h-[40px] rounded-lg text-center whitespace-nowrap shrink-0 transition cursor-pointer ${
+            adminTab === 'seo' ? 'bg-blue-700 text-white shadow-2xs font-black' : 'text-slate-600 hover:text-blue-700 hover:bg-blue-50/50'
+          }`}
+          title="Google Search & Page SEO Controls"
+        >
+          🔍 SEO
+        </button>
+        <button
           onClick={() => setAdminTab('parser-2')}
           className={`px-3 min-h-[40px] rounded-lg text-center whitespace-nowrap shrink-0 transition cursor-pointer ${
             adminTab === 'parser-2' ? 'bg-gradient-to-r from-blue-700 via-indigo-700 to-slate-900 text-white shadow-2xs font-black' : 'text-slate-600 hover:text-indigo-600 hover:bg-indigo-50/50'
@@ -2387,6 +2397,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       {adminTab === 'free-trial' && (
         <div className="space-y-3">
           <AdminFreeTrialManager />
+        </div>
+      )}
+
+      {/* ================= GOOGLE SEARCH & SEO CONTROLS ================= */}
+      {adminTab === 'seo' && (
+        <div className="space-y-3">
+          <AdminSeoManager />
         </div>
       )}
 

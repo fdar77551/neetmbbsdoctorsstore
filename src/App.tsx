@@ -73,7 +73,7 @@ import { CheckCircle2, Package } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { reportSiteError } from './lib/errorReporter';
 import { FreeTrialPopup } from './components/FreeTrialPopup';
-import { FreeTrialConfig } from './types';
+import { FreeTrialConfig, SeoConfig } from './types';
 import {
   DEFAULT_FREE_TRIAL_CONFIG,
   authorizeFreeTrialStart,
@@ -83,7 +83,7 @@ import {
   recordFreeTrialAttempt,
   shouldShowFreeTrialPopup
 } from './lib/freeTrialData';
-import { applyGscVerificationMeta, updatePageSeo } from './lib/seo';
+import { applyGscVerificationMeta, updatePageSeo, updateProductSeo } from './lib/seo';
 
 export default function App() {
   // Navigation & View States
@@ -101,6 +101,7 @@ export default function App() {
 
   // Free Trial Promotional Popup States
   const [freeTrialConfig, setFreeTrialConfig] = useState<FreeTrialConfig>({ ...DEFAULT_FREE_TRIAL_CONFIG });
+  const [seoConfig, setSeoConfig] = useState<SeoConfig | null>(null);
   const [freeTrialTest, setFreeTrialTest] = useState<MockTest | null>(null);
   const [isFreeTrialPopupOpen, setIsFreeTrialPopupOpen] = useState(false);
   const [isStartingFreeTrial, setIsStartingFreeTrial] = useState(false);
@@ -422,6 +423,10 @@ export default function App() {
     setSelectedFormat(format);
     setSelectedCategoryFilter('all');
     setCurrentScreen('format-listing');
+    const nextPath = format === 'pdf' ? '/pdfs' : '/books';
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({ screen: 'format-listing', format }, '', nextPath);
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -445,7 +450,7 @@ export default function App() {
       const urlParams = new URLSearchParams(window.location.search);
       const testParam = urlParams.get('testId') || urlParams.get('mockTest');
 
-      if (testParam || path === 'mock-tests' || path === 'mock-test') {
+      if (testParam || path === 'mock-tests' || path === 'mock-test' || path === 'categories') {
         setCurrentScreen('mock-tests');
       } else if (path === 'neet-full-course' || path === 'course' || path === 'courses' || path.startsWith('course/')) {
         setCurrentScreen('neet-full-course');
@@ -454,8 +459,11 @@ export default function App() {
         setCurrentScreen('neet-pass');
       } else if (path === 'orders' || path === 'my-orders') {
         setCurrentScreen('orders');
-      } else if (path === 'my-pdfs' || path === 'pdfs') {
+      } else if (path === 'my-pdfs') {
         setCurrentScreen('pdfs');
+      } else if (path === 'pdfs' || path === 'softcopy-pdf' || path === 'notes') {
+        setSelectedFormat('pdf');
+        setCurrentScreen('format-listing');
       } else if (path === 'account' || path === 'profile') {
         setCurrentScreen('account');
       } else if (path === 'admin') {
@@ -463,9 +471,10 @@ export default function App() {
       } else if (path === 'books') {
         setSelectedFormat('book');
         setCurrentScreen('format-listing');
-      } else if (path === 'softcopy-pdf' || path === 'notes') {
-        setSelectedFormat('pdf');
-        setCurrentScreen('format-listing');
+      } else if (path === 'login' || path === 'signup') {
+        setCurrentScreen('home');
+        setAuthInitialMode(path === 'signup' ? 'signup' : 'login');
+        setIsAuthOpen(true);
       } else if (!path) {
         setCurrentScreen('home');
       }
@@ -516,24 +525,113 @@ export default function App() {
     if (screen === 'home' || screen === 'format-listing' || screen === 'neet-pass' || screen === 'admin' || screen === 'wishlist' || screen === 'pdfs') {
       refreshProductsFromDatabase('all').catch(() => {});
     }
-    const path = screen === 'home' ? '/' : `/${screen}`;
-    if (window.location.pathname !== path) {
+    let path = screen === 'home' ? '/' : `/${screen}`;
+    if (screen === 'pdfs') path = '/my-pdfs';
+    else if (screen === 'format-listing') path = selectedFormat === 'pdf' ? '/pdfs' : '/books';
+    else if (screen === 'neet-full-course') path = '/course';
+    else if (screen === 'mock-test-cbt') path = '/mock-tests/cbt';
+    else if (screen === 'mock-test-result') path = '/mock-tests/result';
+    if (window.location.pathname + window.location.search !== path) {
       window.history.pushState({ screen }, '', path);
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
 
-  // Sync dynamic page-level SEO metadata on every route change
-  useEffect(() => {
-    updatePageSeo(currentScreen);
-  }, [currentScreen]);
+  const handleFooterNavigate = (rawPath: string) => {
+    if (typeof window === 'undefined') return;
+    const targetUrl = new URL(rawPath, window.location.origin);
+    const clean = targetUrl.pathname.replace(/^\/+|\/+$/g, '');
+    const cat = targetUrl.searchParams.get('category');
 
-  // Apply saved Google Search Console verification meta tag (if configured by admin)
+    if (clean === 'login') {
+      setAuthInitialMode('login');
+      setIsAuthOpen(true);
+      updatePageSeo('login', undefined, seoConfig);
+      if (window.location.pathname !== '/login') {
+        window.history.pushState({ screen: 'home' }, '', '/login');
+      }
+      return;
+    }
+
+    if (clean === 'pdfs' || clean === 'notes' || clean === 'softcopy-pdf') {
+      setSelectedFormat('pdf');
+      setSelectedCategoryFilter('all');
+      setCurrentScreen('format-listing');
+    } else if (clean === 'books') {
+      setSelectedFormat('book');
+      setSelectedCategoryFilter('all');
+      setCurrentScreen('format-listing');
+    } else if (clean === 'mock-tests' || clean === 'categories') {
+      setCurrentScreen('mock-tests');
+    } else if (clean === 'course') {
+      setCurrentScreen('neet-full-course');
+    } else {
+      setCurrentScreen('home');
+    }
+
+    const nextHref = `${targetUrl.pathname}${targetUrl.search}`;
+    if (window.location.pathname + window.location.search !== nextHref) {
+      window.history.pushState({ screen: clean || 'home', category: cat }, '', nextHref);
+    }
+    if (cat) {
+      window.dispatchEvent(new CustomEvent('neetmbbs_select_mock_category', { detail: { category: cat } }));
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  // Support deep links to genuine product detail pages (/?productId=...)
+  useEffect(() => {
+    if (typeof window === 'undefined' || products.length === 0) return;
+    const params = new URLSearchParams(window.location.search);
+    const pid = params.get('productId') || params.get('product');
+    if (pid && !selectedProduct) {
+      const match = products.find((p) => p.id === pid);
+      if (match) setSelectedProduct(match);
+    }
+  }, [products]);
+
+  // Sync dynamic page-level & product-level SEO metadata on every route/modal change
+  useEffect(() => {
+    if (selectedProduct) {
+      updateProductSeo(selectedProduct, seoConfig);
+      return;
+    }
+    const path = typeof window !== 'undefined' ? window.location.pathname.replace(/^\/+|\/+$/g, '') : '';
+    const cat = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('category') : null;
+    if (isAuthOpen && path === 'login') {
+      updatePageSeo('login', undefined, seoConfig);
+      return;
+    }
+    if (currentScreen === 'format-listing') {
+      updatePageSeo(selectedFormat === 'pdf' ? 'pdf-materials' : 'books', undefined, seoConfig);
+      return;
+    }
+    if (currentScreen === 'mock-tests') {
+      if (path === 'categories') {
+        updatePageSeo('categories', undefined, seoConfig);
+      } else if (cat === 'chapter_wise') {
+        updatePageSeo('chapter-wise-tests', undefined, seoConfig);
+      } else if (cat === 'full_subject') {
+        updatePageSeo('full-subject-tests', undefined, seoConfig);
+      } else if (cat === 'full_syllabus') {
+        updatePageSeo('full-syllabus-tests', undefined, seoConfig);
+      } else {
+        updatePageSeo('mock-tests', undefined, seoConfig);
+      }
+      return;
+    }
+    updatePageSeo(currentScreen, undefined, seoConfig);
+  }, [currentScreen, selectedFormat, selectedProduct, seoConfig, isAuthOpen]);
+
+  // Apply saved Google Search Console verification meta tag & SEO overrides
   useEffect(() => {
     fetchSeoConfig()
       .then((res) => {
-        if (res.success && res.config?.gscVerificationCode) {
-          applyGscVerificationMeta(res.config.gscVerificationCode);
+        if (res.success && res.config) {
+          setSeoConfig(res.config);
+          if (res.config.gscVerificationCode) {
+            applyGscVerificationMeta(res.config.gscVerificationCode);
+          }
         }
       })
       .catch(() => {});
@@ -1158,6 +1256,14 @@ export default function App() {
           </ErrorBoundary>
         </main>
 
+        {/* Crawlable Site Directory Footer (Hidden during CBT exam & Admin) */}
+        {!isCbtMode && currentScreen !== 'admin' && (
+          <NewsletterFooter
+            storeConfig={storeConfig}
+            onNavigateLink={handleFooterNavigate}
+          />
+        )}
+
         {/* Fixed Bottom Navigation (Hidden during CBT exam) */}
         {!isCbtMode && (
           <BottomNavigation
@@ -1182,7 +1288,8 @@ export default function App() {
             if (window.history.replaceState) {
               const url = new URL(window.location.href);
               url.searchParams.delete('product');
-              window.history.replaceState({}, '', url.pathname);
+              url.searchParams.delete('productId');
+              window.history.replaceState({}, '', `${url.pathname}${url.search}`);
             }
           }}
           onAddToCart={handleAddToCart}
