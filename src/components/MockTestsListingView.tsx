@@ -35,7 +35,8 @@ import {
   UserProfile,
   MockTestPackagePricing,
   TestCategory,
-  TestCategoryThemePreset
+  TestCategoryThemePreset,
+  FreeTrialConfig
 } from '../types';
 import { 
   getStoredMockTests, 
@@ -63,6 +64,7 @@ import { getCurrentUser } from '../lib/storage';
 import { MockTestLeaderboardModal } from './MockTestLeaderboardModal';
 import { MockTestDetailModal } from './MockTestDetailModal';
 import { MockTestShareModal } from './MockTestShareModal';
+import { fetchFreeTrialState } from '../lib/freeTrialData';
 
 export type MockTestPageView = 
   | 'portal' 
@@ -194,6 +196,10 @@ function getThemeStyles(preset?: TestCategoryThemePreset): ThemeStyleConfig {
 interface MockTestsListingViewProps {
   userProfile?: UserProfile | null;
   isAdmin?: boolean;
+  freeTrialConfig?: FreeTrialConfig | null;
+  freeTrialTest?: MockTest | null;
+  onStartFreeTrial?: (test: MockTest) => void;
+  isStartingFreeTrial?: boolean;
   onStartTest: (test: MockTest, language?: 'en' | 'hi') => void;
   onViewResult?: (test: MockTest, attempt: MockTestAttempt) => void;
   onBuyTest?: (test: MockTest) => void;
@@ -207,6 +213,10 @@ interface MockTestsListingViewProps {
 export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
   userProfile,
   isAdmin = false,
+  freeTrialConfig,
+  freeTrialTest,
+  onStartFreeTrial,
+  isStartingFreeTrial = false,
   onStartTest,
   onViewResult,
   onBuyTest,
@@ -223,6 +233,45 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
   const [categories, setCategories] = useState<TestCategory[]>(() => getStoredTestCategories());
   const [brokenBannerIds, setBrokenBannerIds] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState('');
+  const [localTrialConfig, setLocalTrialConfig] = useState<FreeTrialConfig | null>(freeTrialConfig || null);
+  const [localTrialTest, setLocalTrialTest] = useState<MockTest | null>(freeTrialTest || null);
+
+  useEffect(() => {
+    if (freeTrialConfig !== undefined) setLocalTrialConfig(freeTrialConfig || null);
+  }, [freeTrialConfig]);
+
+  useEffect(() => {
+    if (freeTrialTest !== undefined) setLocalTrialTest(freeTrialTest || null);
+  }, [freeTrialTest]);
+
+  // Ensure the Free Trial test is always fetched from Cloudflare D1 when opening Mock Tests page directly
+  useEffect(() => {
+    let cancelled = false;
+    fetchFreeTrialState()
+      .then(res => {
+        if (cancelled) return;
+        if (res.config) setLocalTrialConfig(res.config);
+        setLocalTrialTest(res.available && res.test ? res.test : null);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const activeFreeTrialTest =
+    localTrialConfig?.enabled && localTrialTest && localTrialTest.status !== 'draft'
+      ? localTrialTest
+      : null;
+
+  const handleLaunchFreeTrial = () => {
+    if (!activeFreeTrialTest) return;
+    if (onStartFreeTrial) {
+      onStartFreeTrial(activeFreeTrialTest);
+    } else {
+      onStartTest(activeFreeTrialTest);
+    }
+  };
 
   // Dynamic multi-page navigation state across default + custom admin categories
   const [pageView, setPageView] = useState<MockTestPageView>(() => {
@@ -1038,6 +1087,39 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
               </div>
             </div>
 
+            {/* Persistent Free Trial NEET Test Spotlight (always visible on Mock Tests / CBT page) */}
+            {activeFreeTrialTest && (
+              <div className="rounded-2xl bg-gradient-to-r from-orange-500 via-pink-600 to-indigo-700 text-white p-3.5 sm:p-4 shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-white/20 backdrop-blur-xs flex items-center justify-center shrink-0">
+                    <Gift className="w-5 h-5 text-amber-200" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-amber-300 text-slate-950 px-2 py-0.5 rounded-md">
+                        Free Trial Test
+                      </span>
+                      <span className="text-[11px] font-semibold text-white/90 tabular-nums">
+                        {activeFreeTrialTest.totalQuestions} Qs · {activeFreeTrialTest.maxMarks || activeFreeTrialTest.totalQuestions * 4} Marks · {activeFreeTrialTest.durationMinutes} min
+                      </span>
+                    </div>
+                    <h3 className="text-sm sm:text-base font-black font-['Outfit',sans-serif] leading-snug mt-0.5 truncate">
+                      {activeFreeTrialTest.title}
+                    </h3>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLaunchFreeTrial}
+                  disabled={isStartingFreeTrial}
+                  className="shrink-0 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-xl bg-white hover:bg-amber-50 text-slate-950 text-xs sm:text-sm font-black shadow-sm transition cursor-pointer disabled:opacity-70"
+                >
+                  <Play className="w-3.5 h-3.5 fill-slate-950" />
+                  <span>{isStartingFreeTrial ? 'Starting...' : 'Start Free Trial'}</span>
+                </button>
+              </div>
+            )}
+
             {/* DYNAMIC TEST CATEGORIES GRID (ONLY 3 PERMANENT DEFAULTS + ADMIN-CREATED VISIBLE CATEGORIES) */}
             <div className="space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-1">
@@ -1235,457 +1317,319 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
         {/* Opens a dedicated clean page with breadcrumbs and test cards! */}
         {/* ============================================================== */}
         {pageView !== 'portal' && (
-          <div className="space-y-4 sm:space-y-5 animate-in fade-in duration-200">
+          <div className="space-y-3 animate-in fade-in duration-200">
 
-            {/* Dedicated Top Breadcrumb Navigation */}
-            <div className="bg-white rounded-2xl p-3 sm:p-4 border border-slate-200 shadow-2xs flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
+            {/* Compact Single-Bar Category Header (Back + Title + Count + Price/History Controls) */}
+            <div className="bg-white rounded-2xl px-3 py-2.5 sm:px-4 sm:py-3 border border-slate-200/90 shadow-2xs flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <button
                   type="button"
                   onClick={() => navigateToPage('portal')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-98 text-slate-700 text-xs font-bold transition cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 min-h-[38px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer shrink-0"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>All Categories</span>
+                  <span className="hidden sm:inline">Categories</span>
                 </button>
-                <span className="text-slate-300">/</span>
-                <span className="text-xs font-black text-slate-900 font-['Outfit',sans-serif]">
-                  {activeCategoryObj
-                    ? activeCategoryObj.name
-                    : pageView === 'free_sample'
-                    ? 'Free Sample Tests'
-                    : pageView === 'purchased'
-                    ? 'My Purchased Tests'
-                    : pageView === 'leaderboard'
-                    ? 'All India Rank Leaderboard'
-                    : 'My Attempt History'}
-                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base sm:text-lg font-black text-slate-900 font-['Outfit',sans-serif] tracking-tight truncate">
+                      {activeCategoryObj
+                        ? activeCategoryObj.name
+                        : pageView === 'free_sample'
+                        ? 'Free Sample Tests'
+                        : pageView === 'purchased'
+                        ? 'My Purchased Tests'
+                        : pageView === 'leaderboard'
+                        ? 'All India Leaderboard'
+                        : 'Attempt History'}
+                    </h2>
+                    <span className="text-[11px] font-black px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 shrink-0 tabular-nums">
+                      {pageView === 'history' ? userAttempts.length : displayedTests.length}
+                    </span>
+                  </div>
+                </div>
               </div>
 
-              <div className="flex items-center gap-1.5 overflow-x-auto">
-                <button
-                  type="button"
-                  onClick={() => setPriceFilter(prev => prev === 'all' ? 'free' : prev === 'free' ? 'premium' : 'all')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
-                    priceFilter === 'free'
-                      ? 'bg-emerald-600 text-white border-emerald-600'
-                      : priceFilter === 'premium'
-                      ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200'
-                  }`}
-                >
-                  {priceFilter === 'all' ? 'All Prices' : priceFilter === 'free' ? '⚡ Free Tests' : '🔒 Premium'}
-                </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {pageView !== 'history' && (
+                  <button
+                    type="button"
+                    onClick={() => setPriceFilter(prev => prev === 'all' ? 'free' : prev === 'free' ? 'premium' : 'all')}
+                    className={`px-2.5 py-1.5 min-h-[36px] rounded-xl text-xs font-bold transition cursor-pointer border whitespace-nowrap ${
+                      priceFilter === 'free'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : priceFilter === 'premium'
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {priceFilter === 'all' ? 'All' : priceFilter === 'free' ? 'Free' : 'Premium'}
+                  </button>
+                )}
 
                 {pageView !== 'history' && (
                   <button
                     type="button"
                     onClick={() => navigateToPage('history')}
-                    className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer"
+                    className="flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] rounded-xl text-xs font-bold bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 transition cursor-pointer whitespace-nowrap tabular-nums"
                   >
                     <History className="w-3.5 h-3.5 text-slate-500" />
-                    <span>My History ({userAttempts.length})</span>
+                    <span className="hidden sm:inline">History</span>
+                    <span>({userAttempts.length})</span>
                   </button>
                 )}
               </div>
             </div>
 
-            {/* Dedicated Hero Header Banner for this category / utility page */}
-            <div className={`rounded-2xl sm:rounded-3xl p-4 sm:p-6 border shadow-2xs flex flex-col md:flex-row md:items-center justify-between gap-3 ${
-              activeCategoryObj
-                ? getThemeStyles(activeCategoryObj.themePreset).heroGradient
-                : pageView === 'free_sample'
-                ? 'bg-gradient-to-r from-emerald-500/10 via-teal-500/10 to-white border-emerald-200'
-                : pageView === 'purchased'
-                ? 'bg-gradient-to-r from-indigo-500/10 via-purple-500/10 to-white border-indigo-200'
-                : 'bg-gradient-to-r from-slate-900 to-slate-800 text-white border-slate-700'
-            }`}>
-              <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-black uppercase tracking-wider mb-1 bg-white/80 text-slate-800 border border-slate-200/80 shadow-2xs">
-                  {pageView === 'chapter_wise' && <BookOpen className="w-3 h-3 text-blue-600" />}
-                  {pageView === 'full_subject' && <FlaskConical className="w-3 h-3 text-purple-600" />}
-                  {pageView === 'full_syllabus' && <Trophy className="w-3 h-3 text-amber-600" />}
-                  {activeCategoryObj && !activeCategoryObj.isDefault && <Layers className="w-3 h-3 text-indigo-600" />}
-                  {pageView === 'free_sample' && <Gift className="w-3 h-3 text-emerald-600" />}
-                  {pageView === 'purchased' && <ShieldCheck className="w-3 h-3 text-indigo-600" />}
-                  {pageView === 'history' && <History className="w-3 h-3 text-purple-600" />}
-                  <span>
-                    {activeCategoryObj
-                      ? (activeCategoryObj.badgeText || (activeCategoryObj.isDefault ? 'Official Series' : 'Custom Series'))
-                      : pageView === 'free_sample'
-                      ? 'Zero Cost CBT Practice'
-                      : pageView === 'purchased'
-                      ? 'Your Active Subscriptions'
-                      : 'Past Performance & Solutions'}
-                  </span>
-                </div>
-
-                <h2 className="text-xl sm:text-2xl font-black font-['Outfit',sans-serif] tracking-tight">
-                  {activeCategoryObj
-                    ? activeCategoryObj.name
-                    : pageView === 'free_sample'
-                    ? 'Free Sample Mock Tests'
-                    : pageView === 'purchased'
-                    ? 'My Purchased Mock Tests'
-                    : 'Your Mock Test Attempts'}
-                </h2>
-
-                <p className={`text-xs sm:text-sm leading-relaxed max-w-2xl ${pageView === 'history' ? 'text-slate-300' : 'text-slate-600'}`}>
-                  {activeCategoryObj
-                    ? activeCategoryObj.description
-                    : pageView === 'free_sample'
-                    ? 'Attend free sample tests immediately to experience the official NTA CBT exam interface.'
-                    : pageView === 'purchased'
-                    ? 'Access all the tests you have purchased or unlocked.'
-                    : 'Review your past test scores, accuracy, and answer explanations.'}
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="text-xs font-black px-3 py-1.5 rounded-xl bg-white shadow-2xs border border-slate-200 text-slate-800">
-                  {pageView === 'history'
-                    ? `${userAttempts.length} Attempts`
-                    : `${displayedTests.length} ${displayedTests.length === 1 ? 'Test' : 'Tests'} Available`}
-                </span>
-              </div>
-            </div>
-
-            {/* Filter and Sub-Navigation Box */}
-            {pageView !== 'history' && (
-              <div className="bg-white rounded-2xl p-4 border border-slate-200 shadow-2xs space-y-3.5">
-                {/* Search Bar */}
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search test by title, chapter name, or code..."
-                    className="w-full pl-10 pr-4 py-2 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white transition"
-                  />
-                </div>
-
-                {/* Sub-Selector for Chapter Wise Tests */}
-                {pageView === 'chapter_wise' && (
-                  <div className="pt-2 border-t border-slate-100 space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <span className="text-xs font-black text-slate-800 uppercase tracking-wider">
-                        Select Subject:
-                      </span>
-
-                      {/* 3 Subject Buttons: Physics, Chemistry, Biology */}
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChapterSubject('Physics');
-                            setSelectedChapter('all');
-                          }}
-                          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
-                            chapterSubject === 'Physics'
-                              ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                              : 'bg-white text-slate-700 border-slate-200 hover:border-blue-300'
-                          }`}
-                        >
-                          <Atom className="w-3.5 h-3.5 text-blue-300" />
-                          <span>Physics</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChapterSubject('Chemistry');
-                            setSelectedChapter('all');
-                          }}
-                          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
-                            chapterSubject === 'Chemistry'
-                              ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
-                              : 'bg-white text-slate-700 border-slate-200 hover:border-amber-300'
-                          }`}
-                        >
-                          <FlaskConical className="w-3.5 h-3.5 text-amber-200" />
-                          <span>Chemistry</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setChapterSubject('Biology');
-                            setSelectedChapter('all');
-                          }}
-                          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
-                            chapterSubject === 'Biology'
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                              : 'bg-white text-slate-700 border-slate-200 hover:border-emerald-300'
-                          }`}
-                        >
-                          <Dna className="w-3.5 h-3.5 text-emerald-200" />
-                          <span>Biology</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Chapters list dynamically derived from admin uploads */}
-                    {availableChapters.length > 0 && (
-                      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs scrollbar-thin">
-                        <span className="text-[11px] font-bold text-slate-400 shrink-0 mr-1">Chapters:</span>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedChapter('all')}
-                          className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer shrink-0 border ${
-                            selectedChapter === 'all'
-                              ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
-                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                          }`}
-                        >
-                          All Chapters ({availableChapters.length})
-                        </button>
-                        {availableChapters.map(chap => (
-                          <button
-                            key={chap}
-                            type="button"
-                            onClick={() => setSelectedChapter(chap)}
-                            className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer shrink-0 border ${
-                              selectedChapter === chap
-                                ? 'bg-orange-600 text-white border-orange-600 shadow-2xs'
-                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                            }`}
-                          >
-                            {chap}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Sub-Selector for Full Subject Tests */}
-                {pageView === 'full_subject' && (
-                  <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
-                    <span className="text-xs font-black text-slate-800 uppercase tracking-wider">
-                      Filter By Subject:
+            {/* Free Trial Spotlight inside Free Sample Tests section too */}
+            {pageView === 'free_sample' && activeFreeTrialTest && (
+              <div className="rounded-2xl bg-gradient-to-r from-orange-500 via-pink-600 to-indigo-700 text-white px-3.5 py-3 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-[11px] font-bold">
+                    <span className="bg-amber-300 text-slate-950 font-black uppercase px-1.5 py-0.5 rounded text-[10px]">
+                      Free Trial
                     </span>
-                    <div className="flex items-center gap-1.5 overflow-x-auto">
+                    <span className="truncate font-black text-sm">{activeFreeTrialTest.title}</span>
+                  </div>
+                  <div className="text-[11px] text-white/90 mt-0.5 tabular-nums">
+                    {activeFreeTrialTest.totalQuestions} Qs · {activeFreeTrialTest.durationMinutes} min · {activeFreeTrialTest.maxMarks || activeFreeTrialTest.totalQuestions * 4} Marks
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLaunchFreeTrial}
+                  disabled={isStartingFreeTrial}
+                  className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-amber-50 text-slate-950 text-xs font-black transition cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-slate-950" />
+                  <span>{isStartingFreeTrial ? 'Starting...' : 'Start Free Trial'}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Slim Compact Filters + Inline Unlock Pass Row (keeps tests right above the fold) */}
+            {pageView !== 'history' && (
+              <div className="bg-white rounded-2xl p-2.5 sm:p-3 border border-slate-200/90 shadow-2xs space-y-2.5">
+                <div className="flex flex-col md:flex-row md:items-center gap-2">
+                  {/* Compact Search */}
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search test, chapter, or code..."
+                      className="w-full pl-8 pr-3 py-1.5 min-h-[38px] text-xs bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white transition"
+                    />
+                  </div>
+
+                  {/* Inline Subject Selector for Chapter Wise */}
+                  {pageView === 'chapter_wise' && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none shrink-0">
+                      {([
+                        { key: 'Physics' as const, active: 'bg-blue-600 text-white border-blue-600', icon: <Atom className="w-3.5 h-3.5" /> },
+                        { key: 'Chemistry' as const, active: 'bg-amber-600 text-white border-amber-600', icon: <FlaskConical className="w-3.5 h-3.5" /> },
+                        { key: 'Biology' as const, active: 'bg-emerald-600 text-white border-emerald-600', icon: <Dna className="w-3.5 h-3.5" /> }
+                      ]).map(s => (
+                        <button
+                          key={s.key}
+                          type="button"
+                          onClick={() => {
+                            setChapterSubject(s.key);
+                            setSelectedChapter('all');
+                          }}
+                          className={`flex items-center gap-1 px-3 py-1.5 min-h-[38px] rounded-xl text-xs font-bold transition cursor-pointer border whitespace-nowrap ${
+                            chapterSubject === s.key
+                              ? s.active
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {s.icon}
+                          <span>{s.key}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Inline Subject Selector for Full Subject */}
+                  {pageView === 'full_subject' && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none shrink-0">
                       {(['all', 'Physics', 'Chemistry', 'Biology'] as const).map(subj => (
                         <button
                           key={subj}
                           type="button"
                           onClick={() => setFullSubjectSubFilter(subj)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer border ${
+                          className={`px-3 py-1.5 min-h-[38px] rounded-xl text-xs font-bold transition cursor-pointer border whitespace-nowrap ${
                             fullSubjectSubFilter === subj
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                           }`}
                         >
                           {subj === 'all' ? 'All Subjects' : subj}
                         </button>
                       ))}
                     </div>
-                  </div>
-                )}
-              </div>
-            )}
+                  )}
+                </div>
 
-            {/* Dynamic Subject Package Pass Banners for Dedicated Pages */}
-            {pageView === 'chapter_wise' && (() => {
-              const isSubjectUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, `package:chapter_wise:${chapterSubject}`);
-              const price = chapterSubject === 'Biology' 
-                ? pricingPackages.chapterWiseBiologyPrice 
-                : chapterSubject === 'Chemistry' 
-                ? pricingPackages.chapterWiseChemistryPrice 
-                : pricingPackages.chapterWisePhysicsPrice;
-              const origPrice = chapterSubject === 'Biology'
-                ? (pricingPackages.chapterWiseBiologyOriginalPrice || 399)
-                : chapterSubject === 'Chemistry'
-                ? (pricingPackages.chapterWiseChemistryOriginalPrice || 399)
-                : (pricingPackages.chapterWisePhysicsOriginalPrice || 399);
-
-              return (
-                <div className={`rounded-2xl p-3.5 sm:p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs ${
-                  isSubjectUnlocked
-                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
-                    : chapterSubject === 'Biology'
-                    ? 'bg-gradient-to-r from-emerald-50 via-teal-50/40 to-white border-emerald-200'
-                    : chapterSubject === 'Chemistry'
-                    ? 'bg-gradient-to-r from-amber-50 via-orange-50/40 to-white border-amber-200'
-                    : 'bg-gradient-to-r from-blue-50 via-indigo-50/40 to-white border-blue-200'
-                }`}>
-                  <div className="flex items-center gap-3">
-                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-base shrink-0 ${
-                      isSubjectUnlocked
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : chapterSubject === 'Biology'
-                        ? 'bg-emerald-500 text-white'
-                        : chapterSubject === 'Chemistry'
-                        ? 'bg-amber-500 text-white'
-                        : 'bg-blue-600 text-white'
-                    }`}>
-                      {isSubjectUnlocked ? <CheckCircle2 className="w-5 h-5" /> : chapterSubject === 'Biology' ? '🧬' : chapterSubject === 'Chemistry' ? '🧪' : '⚛️'}
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-xs sm:text-sm font-black text-slate-900 font-['Outfit',sans-serif]">
-                          {chapterSubject} Chapter Wise Tests Pass
-                        </h4>
-                        {isSubjectUnlocked ? (
-                          <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-300">
-                            Active / Unlocked
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-black uppercase bg-rose-100 text-rose-800 px-2 py-0.5 rounded-md">
-                            Subject Pass
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-600 mt-0.5">
-                        {isSubjectUnlocked
-                          ? `You have full access to all ${chapterSubject} chapter-wise mock tests. Enjoy unlimited NTA CBT attempts!`
-                          : `Unlock all ${chapterSubject} chapter tests at once with NTA timer, answers & detailed explanations.`}
-                      </p>
-                    </div>
-                  </div>
-
-                  {!isSubjectUnlocked && (
-                    <div className="flex items-center gap-3 shrink-0 self-end sm:self-auto">
-                      <div className="text-right">
-                        <span className="text-[11px] text-slate-400 line-through block">₹{origPrice}</span>
-                        <span className="text-sm font-black text-slate-900 font-['Outfit',sans-serif]">₹{price}</span>
-                      </div>
+                {/* Compact Chapters Horizontal Strip */}
+                {pageView === 'chapter_wise' && availableChapters.length > 0 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedChapter('all')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer shrink-0 border ${
+                        selectedChapter === 'all'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      All ({availableChapters.length})
+                    </button>
+                    {availableChapters.map(chap => (
                       <button
+                        key={chap}
                         type="button"
-                        onClick={() => handleBuyPackage(`package:chapter_wise:${chapterSubject}`, `NEET 2026 ${chapterSubject} Chapter Wise Tests Pass`, price, origPrice)}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-black text-white shadow-xs transition cursor-pointer flex items-center gap-1.5 ${
-                          chapterSubject === 'Biology'
-                            ? 'bg-emerald-600 hover:bg-emerald-700'
-                            : chapterSubject === 'Chemistry'
-                            ? 'bg-amber-600 hover:bg-amber-700'
-                            : 'bg-blue-600 hover:bg-blue-700'
+                        onClick={() => setSelectedChapter(chap)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer shrink-0 border ${
+                          selectedChapter === chap
+                            ? 'bg-orange-600 text-white border-orange-600'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
                         }`}
                       >
-                        <Lock className="w-3.5 h-3.5" />
-                        <span>Unlock {chapterSubject} Pass</span>
+                        {chap}
                       </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+                    ))}
+                  </div>
+                )}
 
-            {pageView === 'full_subject' && (() => {
-              const isAllSubjectsUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, 'package:full_subject');
-              const price = pricingPackages.fullSubjectAll3Price;
-              const origPrice = pricingPackages.fullSubjectAll3OriginalPrice || 599;
+                {/* Sleek Single-Row Unlock Pass Strip (clearly visible without pushing tests down) */}
+                {pageView === 'chapter_wise' && (() => {
+                  const isSubjectUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, `package:chapter_wise:${chapterSubject}`);
+                  const price = chapterSubject === 'Biology'
+                    ? pricingPackages.chapterWiseBiologyPrice
+                    : chapterSubject === 'Chemistry'
+                    ? pricingPackages.chapterWiseChemistryPrice
+                    : pricingPackages.chapterWisePhysicsPrice;
+                  const origPrice = chapterSubject === 'Biology'
+                    ? (pricingPackages.chapterWiseBiologyOriginalPrice || 399)
+                    : chapterSubject === 'Chemistry'
+                    ? (pricingPackages.chapterWiseChemistryOriginalPrice || 399)
+                    : (pricingPackages.chapterWisePhysicsOriginalPrice || 399);
 
-              return (
-                <div className={`rounded-2xl p-3.5 sm:p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs ${
-                  isAllSubjectsUnlocked
-                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
-                    : 'bg-gradient-to-r from-teal-50 via-emerald-50/40 to-white border-teal-200'
-                }`}>
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-teal-600 text-white flex items-center justify-center font-bold text-base shrink-0 shadow-xs">
-                      {isAllSubjectsUnlocked ? <CheckCircle2 className="w-5 h-5" /> : '🧪'}
+                  return (
+                    <div className={`rounded-xl px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      isSubjectUnlocked
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-slate-50 border-slate-200 text-slate-800'
+                    }`}>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {isSubjectUnlocked ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        ) : (
+                          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                        )}
+                        <span className="font-bold truncate">
+                          {isSubjectUnlocked
+                            ? `${chapterSubject} Chapter Wise Pass Active`
+                            : `Unlock all ${chapterSubject} chapter tests in one pass`}
+                        </span>
+                      </div>
+                      {!isSubjectUnlocked && (
+                        <button
+                          type="button"
+                          onClick={() => handleBuyPackage(`package:chapter_wise:${chapterSubject}`, `NEET 2026 ${chapterSubject} Chapter Wise Tests Pass`, price, origPrice)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-black text-white transition cursor-pointer flex items-center gap-1.5 shrink-0 tabular-nums ${
+                            chapterSubject === 'Biology'
+                              ? 'bg-emerald-600 hover:bg-emerald-700'
+                              : chapterSubject === 'Chemistry'
+                              ? 'bg-amber-600 hover:bg-amber-700'
+                              : 'bg-blue-600 hover:bg-blue-700'
+                          }`}
+                        >
+                          <span>Unlock ₹{price}</span>
+                          <span className="text-[10px] font-semibold line-through opacity-80">₹{origPrice}</span>
+                        </button>
+                      )}
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-xs sm:text-sm font-black text-slate-900 font-['Outfit',sans-serif]">
-                          All 3 Full Subjects Pass (Physics + Chemistry + Biology)
-                        </h4>
+                  );
+                })()}
+
+                {pageView === 'full_subject' && (() => {
+                  const isAllSubjectsUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, 'package:full_subject');
+                  const price = pricingPackages.fullSubjectAll3Price;
+                  const origPrice = pricingPackages.fullSubjectAll3OriginalPrice || 599;
+
+                  return (
+                    <div className={`rounded-xl px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      isAllSubjectsUnlocked
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-teal-50/70 border-teal-200 text-teal-950'
+                    }`}>
+                      <div className="flex items-center gap-2 min-w-0">
                         {isAllSubjectsUnlocked ? (
-                          <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-300">
-                            Active / Unlocked
-                          </span>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                         ) : (
-                          <span className="text-[10px] font-black uppercase bg-teal-100 text-teal-800 px-2 py-0.5 rounded-md">
-                            All 3 Bundle
-                          </span>
+                          <Lock className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                         )}
+                        <span className="font-bold truncate">
+                          {isAllSubjectsUnlocked
+                            ? 'All 3 Full Subjects Pass (PCB) Active'
+                            : 'Unlock all Full Subject tests (Physics + Chemistry + Biology)'}
+                        </span>
                       </div>
-                      <p className="text-[11px] text-slate-600 mt-0.5">
-                        {isAllSubjectsUnlocked
-                          ? 'You have unlocked all 3 Full Subject Tests. Enjoy official 180-marks NTA tests.'
-                          : 'Unlock all 180-marks full subject tests across Physics, Chemistry, and Biology in one pass.'}
-                      </p>
+                      {!isAllSubjectsUnlocked && (
+                        <button
+                          type="button"
+                          onClick={() => handleBuyPackage('package:full_subject', 'NEET 2026 All 3 Full Subjects Tests Pass (PCB)', price, origPrice)}
+                          className="px-3 py-1.5 rounded-lg text-xs font-black text-white bg-teal-600 hover:bg-teal-700 transition cursor-pointer flex items-center gap-1.5 shrink-0 tabular-nums"
+                        >
+                          <span>Unlock ₹{price}</span>
+                          <span className="text-[10px] font-semibold line-through opacity-80">₹{origPrice}</span>
+                        </button>
+                      )}
                     </div>
-                  </div>
+                  );
+                })()}
 
-                  {!isAllSubjectsUnlocked && (
-                    <div className="flex items-center gap-3 shrink-0 self-end sm:self-auto">
-                      <div className="text-right">
-                        <span className="text-[11px] text-slate-400 line-through block">₹{origPrice}</span>
-                        <span className="text-sm font-black text-slate-900 font-['Outfit',sans-serif]">₹{price}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleBuyPackage('package:full_subject', 'NEET 2026 All 3 Full Subjects Tests Pass (PCB)', price, origPrice)}
-                        className="px-3.5 py-1.5 rounded-xl text-xs font-black text-white bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 shadow-xs transition cursor-pointer flex items-center gap-1.5"
-                      >
-                        <Lock className="w-3.5 h-3.5" />
-                        <span>Unlock All 3 Subjects (₹{price})</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+                {pageView === 'full_syllabus' && (() => {
+                  const isGrandUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, 'package:full_syllabus');
+                  const price = pricingPackages.fullSyllabusAllPrice;
+                  const origPrice = pricingPackages.fullSyllabusAllOriginalPrice || 799;
 
-            {pageView === 'full_syllabus' && (() => {
-              const isGrandUnlocked = hasUserPurchasedPackage(effectiveUser?.uid, effectiveUser?.email, 'package:full_syllabus');
-              const price = pricingPackages.fullSyllabusAllPrice;
-              const origPrice = pricingPackages.fullSyllabusAllOriginalPrice || 799;
-
-              return (
-                <div className={`rounded-2xl p-3.5 sm:p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs ${
-                  isGrandUnlocked
-                    ? 'bg-emerald-50/80 border-emerald-300 text-emerald-950'
-                    : 'bg-gradient-to-r from-indigo-50 via-purple-50/40 to-white border-indigo-200'
-                }`}>
-                  <div className="flex items-center gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center font-bold text-base shrink-0 shadow-xs">
-                      {isGrandUnlocked ? <CheckCircle2 className="w-5 h-5" /> : '🏆'}
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-xs sm:text-sm font-black text-slate-900 font-['Outfit',sans-serif]">
-                          Full Syllabus NEET Grand Test Series Pass
-                        </h4>
+                  return (
+                    <div className={`rounded-xl px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      isGrandUnlocked
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-indigo-50/70 border-indigo-200 text-indigo-950'
+                    }`}>
+                      <div className="flex items-center gap-2 min-w-0">
                         {isGrandUnlocked ? (
-                          <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-md border border-emerald-300">
-                            Active / Unlocked
-                          </span>
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                         ) : (
-                          <span className="text-[10px] font-black uppercase bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded-md">
-                            Grand Pass
-                          </span>
+                          <Lock className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
                         )}
+                        <span className="font-bold truncate">
+                          {isGrandUnlocked
+                            ? 'Full Syllabus Grand Test Series Pass Active'
+                            : 'Unlock all 720-marks Full Syllabus Grand Tests'}
+                        </span>
                       </div>
-                      <p className="text-[11px] text-slate-600 mt-0.5">
-                        {isGrandUnlocked
-                          ? 'You have unlocked all 720-marks Grand Mock Tests. Compete for All India Rank!'
-                          : 'Unlock all 720-marks full PCB grand tests with live AIR leaderboards and solutions.'}
-                      </p>
+                      {!isGrandUnlocked && (
+                        <button
+                          type="button"
+                          onClick={() => handleBuyPackage('package:full_syllabus', 'NEET 2026 Full Syllabus Grand Mock Test Series Pass', price, origPrice)}
+                          className="px-3 py-1.5 rounded-lg text-xs font-black text-white bg-indigo-600 hover:bg-indigo-700 transition cursor-pointer flex items-center gap-1.5 shrink-0 tabular-nums"
+                        >
+                          <span>Unlock ₹{price}</span>
+                          <span className="text-[10px] font-semibold line-through opacity-80">₹{origPrice}</span>
+                        </button>
+                      )}
                     </div>
-                  </div>
-
-                  {!isGrandUnlocked && (
-                    <div className="flex items-center gap-3 shrink-0 self-end sm:self-auto">
-                      <div className="text-right">
-                        <span className="text-[11px] text-slate-400 line-through block">₹{origPrice}</span>
-                        <span className="text-sm font-black text-slate-900 font-['Outfit',sans-serif]">₹{price}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleBuyPackage('package:full_syllabus', 'NEET 2026 Full Syllabus Grand Mock Test Series Pass', price, origPrice)}
-                        className="px-3.5 py-1.5 rounded-xl text-xs font-black text-white bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 shadow-xs transition cursor-pointer flex items-center gap-1.5"
-                      >
-                        <Lock className="w-3.5 h-3.5" />
-                        <span>Unlock Grand Pass (₹{price})</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+                  );
+                })()}
+              </div>
+            )}
 
             {/* ATTEMPT HISTORY SECTION */}
             {pageView === 'history' && (

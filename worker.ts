@@ -471,28 +471,15 @@ async function fetchR2Json(key: string): Promise<any> {
   return fetchJsonSafe(`${R2_FALLBACK_BASE}/${key.replace(/^\/+/, '')}`);
 }
 
-async function putRtdbJson(path: string, data: any): Promise<boolean> {
-  try {
-    const resp = await fetch(`${FIREBASE_RTDB_BASE}/${path}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-    return resp.ok;
-  } catch {
-    return false;
-  }
+async function putRtdbJson(_path: string, _data: any): Promise<boolean> {
+  // Cloudflare D1 & R2 are the sole source of truth for app data.
+  // Legacy Firebase RTDB writes are disabled to avoid free-tier quota exhaustion and stale resurrection.
+  return false;
 }
 
-async function deleteRtdbJson(path: string): Promise<boolean> {
-  try {
-    const resp = await fetch(`${FIREBASE_RTDB_BASE}/${path}.json`, {
-      method: 'DELETE'
-    });
-    return resp.ok;
-  } catch {
-    return false;
-  }
+async function deleteRtdbJson(_path: string): Promise<boolean> {
+  // Legacy Firebase RTDB writes/deletes disabled; Cloudflare D1 is authoritative.
+  return false;
 }
 
 function isProductPubliclyVisible(p: any): boolean {
@@ -608,6 +595,18 @@ async function getDeletedProductIdsFromD1(db: D1Database): Promise<Set<string>> 
 
 async function saveDeletedProductIdsToD1(db: D1Database, ids: Set<string>): Promise<void> {
   await setStoreConfigJson(db, 'deleted_product_ids', Array.from(ids));
+}
+
+async function getDeletedTestIdsFromD1(db: D1Database): Promise<Set<string>> {
+  const raw = await getStoreConfigJson(db, 'deleted_test_ids');
+  if (Array.isArray(raw)) {
+    return new Set(raw.map((id: any) => String(id || '').trim()).filter(Boolean));
+  }
+  return new Set<string>();
+}
+
+async function saveDeletedTestIdsToD1(db: D1Database, ids: Set<string>): Promise<void> {
+  await setStoreConfigJson(db, 'deleted_test_ids', Array.from(ids));
 }
 
 function extractR2KeyFromUrl(inputUrl?: string): string | null {
@@ -783,6 +782,9 @@ async function purgeWorkerProductCache(requestUrl: URL): Promise<void> {
       `${origin}/api/db/products?scope=public`,
       `${origin}/api/d1/products`,
       `${origin}/api/d1/products?scope=public`,
+      `${origin}/api/db/mock-tests`,
+      `${origin}/api/d1/tests`,
+      `${origin}/api/free-trial`,
       `${origin}/sitemap.xml`,
       `${origin}/robots.txt`,
       `${origin}/api/db/audit`,
@@ -1295,22 +1297,15 @@ async function hydrateMockTestsIfEmpty(db: D1Database): Promise<void> {
     const countRow: any = await db.prepare(`SELECT COUNT(*) AS cnt FROM mock_tests`).first();
     if (Number(countRow?.cnt || 0) > 0) return;
 
-    const [r2Index, rtdbTests] = await Promise.all([
-      fetchR2Json('parser2/db/mock_tests_index.json'),
-      fetchJsonSafe(`${FIREBASE_RTDB_BASE}/mock_tests.json`)
-    ]);
-
-    const merged = new Map<string, any>();
-    if (Array.isArray(r2Index?.tests)) {
-      for (const t of r2Index.tests) if (t?.id) merged.set(t.id, t);
-    }
-    if (rtdbTests && typeof rtdbTests === 'object') {
-      const list = Array.isArray(rtdbTests) ? rtdbTests : Object.values(rtdbTests);
-      for (const t of list) if (t?.id && !merged.has(t.id)) merged.set(t.id, t);
-    }
+    const deletedIds = await getDeletedTestIdsFromD1(db);
+    // Do NOT re-hydrate from legacy Firebase RTDB; only consult R2 backup if D1 is completely empty
+    // and never resurrect any test ID recorded in deleted_test_ids.
+    const r2Index = await fetchR2Json('parser2/db/mock_tests_index.json');
+    if (!Array.isArray(r2Index?.tests) || r2Index.tests.length === 0) return;
 
     const now = new Date().toISOString();
-    for (const t of merged.values()) {
+    for (const t of r2Index.tests) {
+      if (!t?.id || deletedIds.has(String(t.id))) continue;
       const { questions: _, ...cleanTest } = t;
       await db
         .prepare(
@@ -1328,8 +1323,13 @@ async function hydrateMockTestsIfEmpty(db: D1Database): Promise<void> {
 
 async function getAllTestsFromD1(db: D1Database): Promise<any[]> {
   await hydrateMockTestsIfEmpty(db);
-  const { results } = await db.prepare(`SELECT * FROM mock_tests`).all();
+  const [queryRes, deletedIds] = await Promise.all([
+    db.prepare(`SELECT * FROM mock_tests`).all(),
+    getDeletedTestIdsFromD1(db)
+  ]);
+  const results = queryRes.results;
   const tests = (results || [])
+    .filter((r: any) => r?.id && !deletedIds.has(String(r.id)))
     .map((r: any) => {
       if (r.data) {
         try {
@@ -2820,29 +2820,46 @@ export default {
                 : body && typeof body === 'object' && body.id
                   ? [body]
                   : [];
+          const isSingleObject = !Array.isArray(body) && !Array.isArray(body?.tests) && body && typeof body === 'object' && body.id;
+          const deletedIds = await getDeletedTestIdsFromD1(db);
+          let deletedIdsChanged = false;
+          let savedCount = 0;
           const now = new Date().toISOString();
           for (const t of list) {
             if (!t?.id) continue;
+            const tid = String(t.id).trim();
+            // Skip tombstoned tests during bulk array syncs so stale browser tabs can never resurrect deleted tests
+            if (!isSingleObject && deletedIds.has(tid)) continue;
+            if (isSingleObject && deletedIds.has(tid)) {
+              deletedIds.delete(tid);
+              deletedIdsChanged = true;
+            }
             const { questions: _, ...clean } = t;
             await db
               .prepare(
                 `INSERT INTO mock_tests (id, title, data, updated_at) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET title=?2, data=?3, updated_at=?4`
               )
-              .bind(clean.id, clean.title || 'Untitled', JSON.stringify(clean), now)
+              .bind(tid, clean.title || 'Untitled', JSON.stringify({ ...clean, id: tid, updatedAt: clean.updatedAt || now }), now)
               .run();
+            savedCount++;
           }
-          return jsonResponse({ success: true, savedCount: list.length, count: list.length });
+          if (deletedIdsChanged) {
+            await saveDeletedTestIdsToD1(db, deletedIds);
+          }
+          await purgeWorkerProductCache(url).catch(() => {});
+          return jsonResponse({ success: true, savedCount, count: savedCount });
         }
         if (request.method === 'DELETE') {
           const auth = isAdminAuthorized(request);
           if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
-          const id = url.searchParams.get('id');
+          const id = (url.searchParams.get('id') || '').trim();
           if (!id) return jsonResponse({ success: false, error: 'id required' }, 400);
+          const deletedIds = await getDeletedTestIdsFromD1(db);
+          deletedIds.add(id);
+          await saveDeletedTestIdsToD1(db, deletedIds);
           await db.prepare(`DELETE FROM mock_tests WHERE id = ?`).bind(id).run();
           await db.prepare(`DELETE FROM mock_questions WHERE test_id = ?`).bind(id).run();
-          await deleteRtdbJson(`mock_tests/${encodeURIComponent(id)}`);
-          await deleteRtdbJson(`mock_questions/${encodeURIComponent(id)}`);
           // Safety: if this was the selected free trial test, auto-disable popup
           const ft = await getStoreConfigJson(db, 'free_trial_config');
           if (ft && ft.selectedTestId === id) {
@@ -2854,10 +2871,11 @@ export default {
               updatedAt: new Date().toISOString()
             };
             await setStoreConfigJson(db, 'free_trial_config', disabled).catch(() => {});
-            await putRtdbJson('config/free_trial_config', disabled).catch(() => {});
           }
+          await purgeWorkerProductCache(url).catch(() => {});
+          const checkRow = await db.prepare(`SELECT id FROM mock_tests WHERE id = ?`).bind(id).first();
           const remaining = await getAllTestsFromD1(db);
-          return jsonResponse({ success: true, deletedId: id, remainingCount: remaining.length });
+          return jsonResponse({ success: !checkRow, verifiedDeleted: !checkRow, deletedId: id, remainingCount: remaining.length });
         }
       }
 
@@ -2886,7 +2904,12 @@ export default {
             )
             .bind(testId, updated.title || 'Untitled', JSON.stringify(updated), updated.updatedAt)
             .run();
-          await putRtdbJson(`mock_tests/${encodeURIComponent(testId)}`, updated);
+          const deletedIds = await getDeletedTestIdsFromD1(db);
+          if (deletedIds.has(testId)) {
+            deletedIds.delete(testId);
+            await saveDeletedTestIdsToD1(db, deletedIds);
+          }
+          await purgeWorkerProductCache(url).catch(() => {});
           // Re-check free trial safety if test was unpublished
           if (updated.status === 'draft' || updated.visibility === 'draft' || updated.visibility === 'unlisted') {
             await getFreeTrialStateFromD1(db);
@@ -2896,10 +2919,11 @@ export default {
         if (request.method === 'DELETE') {
           const auth = isAdminAuthorized(request);
           if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const deletedIds = await getDeletedTestIdsFromD1(db);
+          deletedIds.add(testId);
+          await saveDeletedTestIdsToD1(db, deletedIds);
           await db.prepare(`DELETE FROM mock_tests WHERE id = ?`).bind(testId).run();
           await db.prepare(`DELETE FROM mock_questions WHERE test_id = ?`).bind(testId).run();
-          await deleteRtdbJson(`mock_tests/${encodeURIComponent(testId)}`);
-          await deleteRtdbJson(`mock_questions/${encodeURIComponent(testId)}`);
           const ft = await getStoreConfigJson(db, 'free_trial_config');
           if (ft && ft.selectedTestId === testId) {
             const disabled = {
@@ -2910,8 +2934,8 @@ export default {
               updatedAt: new Date().toISOString()
             };
             await setStoreConfigJson(db, 'free_trial_config', disabled).catch(() => {});
-            await putRtdbJson('config/free_trial_config', disabled).catch(() => {});
           }
+          await purgeWorkerProductCache(url).catch(() => {});
           const checkRow = await db.prepare(`SELECT id FROM mock_tests WHERE id = ?`).bind(testId).first();
           return jsonResponse({ success: !checkRow, deletedId: testId, verifiedDeleted: !checkRow });
         }

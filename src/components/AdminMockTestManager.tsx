@@ -73,6 +73,7 @@ import {
 import { 
   getStoredMockTests, 
   saveStoredMockTests, 
+  deleteMockTestFromCloudflare,
   getStoredMockQuestions, 
   saveStoredMockQuestions,
   parseQuestionsFromRawText,
@@ -1060,7 +1061,7 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
       }
       setIsCreatingTest(false);
       setEditingTestId(null);
-      triggerToast(statusOverride === 'draft' ? '✓ Test saved as draft & synced to Firebase!' : '✓ Mock test updated & synced live to Firebase!');
+      triggerToast(statusOverride === 'draft' ? '✓ Test saved as draft & synced to Cloudflare D1!' : '✓ Mock test updated & synced live to Cloudflare D1!');
       if (openQuestionsBuilder && savedTest) {
         setActiveTab('questions');
       }
@@ -1076,31 +1077,34 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
       setSelectedTest(newTest);
       setIsCreatingTest(false);
       setEditingTestId(null);
-      triggerToast(statusOverride === 'draft' ? '✓ Test saved as draft & synced to Firebase!' : '✓ New mock test published & live on Firebase!');
+      triggerToast(statusOverride === 'draft' ? '✓ Test saved as draft & synced to Cloudflare D1!' : '✓ New mock test published & live on Cloudflare D1!');
       if (openQuestionsBuilder) {
         setActiveTab('questions');
       }
     }
   };
 
-  // Confirm and Delete Test Safely
-  const handleConfirmDelete = () => {
+  // Confirm and Delete Test Permanently from Cloudflare D1 (with tombstone protection)
+  const handleConfirmDelete = async () => {
     if (!deleteConfirmTest) return;
     const testId = deleteConfirmTest.id;
-    try {
-      localStorage.removeItem(`neetmbbs_mock_questions_${testId}`);
-      if (typeof fetch !== 'undefined') {
-        fetch(`https://ncertify-neet-master-tests-default-rtdb.firebaseio.com/mock_tests/${testId}.json`, { method: 'DELETE' }).catch(() => {});
-        fetch(`https://ncertify-neet-master-tests-default-rtdb.firebaseio.com/mock_questions/${testId}.json`, { method: 'DELETE' }).catch(() => {});
-      }
-    } catch (e) {
-      console.warn('Questions storage cleanup note:', e);
-    }
-    const updated = tests.filter(t => t.id !== testId);
-    handleSaveTestsList(updated);
-    if (selectedTest?.id === testId) setSelectedTest(null);
+    const testTitle = deleteConfirmTest.title || testId;
     setDeleteConfirmTest(null);
-    triggerToast('✓ Test and questions deleted & synced to Firebase');
+
+    const res = await deleteMockTestFromCloudflare(testId);
+    if (!res.success) {
+      triggerToast(`❌ Failed to delete "${testTitle}": ${res.error || 'Server error'}. Please try again.`);
+      return;
+    }
+
+    setTests(prev => prev.filter(t => t.id !== testId));
+    if (selectedTest?.id === testId) setSelectedTest(null);
+    const isLiveDomain = typeof window !== 'undefined' && window.location.hostname.includes('neetmbbsdoctors.site');
+    triggerToast(
+      isLiveDomain
+        ? `✓ "${testTitle}" permanently deleted from Cloudflare D1`
+        : `✓ "${testTitle}" deleted from preview DB only (deploy & delete on neetmbbsdoctors.site for live)`
+    );
   };
 
   // Duplicate Test

@@ -971,6 +971,10 @@ export default function App() {
               <MockTestsListingView
                 userProfile={userProfile}
                 isAdmin={isAdmin}
+                freeTrialConfig={freeTrialConfig}
+                freeTrialTest={freeTrialTest}
+                onStartFreeTrial={handleStartFreeTrial}
+                isStartingFreeTrial={isStartingFreeTrial}
                 onStartTest={handleStartMockTest}
                 onViewResult={(test, attempt) => {
                   setActiveMockTest(test);

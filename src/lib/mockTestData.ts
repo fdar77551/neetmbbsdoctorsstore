@@ -400,37 +400,7 @@ export function saveStoredMockTests(tests: MockTest[]) {
       window.dispatchEvent(new Event('neetmbbs_mock_tests_updated'));
     }
 
-    // 3. Direct sync to Firebase Realtime Database (SDK + REST)
-    try {
-      const testsMap: Record<string, any> = {};
-      cleanTests.forEach(t => {
-        if (t && t.id) {
-          testsMap[t.id] = t;
-        }
-      });
-
-      // Firebase RTDB SDK rejects ANY property with value `undefined`.
-      // Clean recursively so undefined values are omitted or replaced with null.
-      const safeTestsMap = cleanForFirebase(testsMap);
-
-      if (rtdb) {
-        rtdbSet(ref(rtdb, 'mock_tests'), safeTestsMap).catch(err => {
-          console.warn('Firebase RTDB SDK mock_tests save warning:', err);
-        });
-      }
-
-      if (typeof fetch !== 'undefined') {
-        fetch(`${FIREBASE_RTDB_BASE}/mock_tests.json`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(safeTestsMap)
-        }).catch(err => console.warn('Firebase RTDB REST mock_tests save warning:', err));
-      }
-    } catch (fbErr) {
-      console.warn('Firebase sync mock tests error:', fbErr);
-    }
-
-    // 4. Sync to Cloudflare D1 Database (/api/d1/tests) & backend
+    // 3. Cloudflare D1 Database is the sole cloud source of truth (no Firebase RTDB writes).
     if (typeof fetch !== 'undefined') {
       const adminHeaders = getAdminRequestHeaders({ 'Content-Type': 'application/json' });
       fetch(resolveApiUrl('/api/d1/tests'), {
@@ -447,6 +417,59 @@ export function saveStoredMockTests(tests: MockTest[]) {
     }
   } catch (e) {
     console.error('Error saving mock tests:', e);
+  }
+}
+
+/**
+ * Permanently deletes a mock test and its questions from Cloudflare D1 (with tombstone protection)
+ * and updates localStorage + IndexedDB ONLY after server confirmation (never writes to Firebase RTDB).
+ */
+export async function deleteMockTestFromCloudflare(testId: string): Promise<{
+  success: boolean;
+  verifiedDeleted?: boolean;
+  error?: string;
+}> {
+  const cleanId = String(testId || '').trim();
+  if (!cleanId) return { success: false, error: 'Missing test ID' };
+
+  try {
+    const adminHeaders = getAdminRequestHeaders({ 'Content-Type': 'application/json' });
+    const resp = await fetch(resolveApiUrl(`/api/db/mock-tests/${encodeURIComponent(cleanId)}`), {
+      method: 'DELETE',
+      headers: adminHeaders,
+      cache: 'no-store'
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || data?.success === false) {
+      return {
+        success: false,
+        error: data?.error || `Server rejected deletion (HTTP ${resp.status})`
+      };
+    }
+
+    // Remove locally from localStorage & IndexedDB only after Cloudflare D1 confirms deletion
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(`neetmbbs_mock_questions_${cleanId}`);
+        const raw = localStorage.getItem(MOCK_TESTS_STORAGE_KEY);
+        const current: MockTest[] = raw ? JSON.parse(raw) : [];
+        const remaining = Array.isArray(current) ? current.filter(t => t && t.id !== cleanId) : [];
+        localStorage.setItem(MOCK_TESTS_STORAGE_KEY, JSON.stringify(remaining));
+        idbSaveTests(remaining).catch(() => {});
+        if (typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('neetmbbs_mock_tests_updated', {
+            detail: { fromServer: true, deletedId: cleanId }
+          }));
+        }
+      } catch {}
+    }
+
+    return { success: true, verifiedDeleted: Boolean(data?.verifiedDeleted ?? true) };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Network error while deleting test from Cloudflare D1'
+    };
   }
 }
 
@@ -505,9 +528,10 @@ export function getLastMockTestsSyncError(): string | null {
 }
 
 /**
- * Universal Multi-Source Synchronizer for Mock Tests:
- * Syncs from Express/Worker Backend DB, Cloudflare D1, Firebase RTDB, and IndexedDB,
- * surfacing API errors cleanly instead of silently pretending sync succeeded.
+ * Authoritative Synchronizer for Mock Tests:
+ * Reads exclusively from Cloudflare D1 (/api/db/mock-tests & /api/d1/tests) with cache:'no-store'.
+ * Never merges stale Firebase RTDB or IndexedDB records back in when D1 responds, so deleted tests
+ * never reappear.
  */
 export async function syncAllMockTestsFromSources(options?: { throwOnError?: boolean }): Promise<MockTest[]> {
   const mergedMap = new Map<string, MockTest>();
@@ -520,17 +544,9 @@ export async function syncAllMockTestsFromSources(options?: { throwOnError?: boo
     }
   };
 
-  // 1. Try IndexedDB first as instant warm cache
-  try {
-    const fromIdb = await idbGetTests();
-    if (fromIdb && fromIdb.length > 0) {
-      mergeList(fromIdb);
-    }
-  } catch {}
-
   const safeFetchJson = async (url: string, label: string): Promise<{ data: any; error?: string }> => {
     try {
-      const resp = await fetch(url);
+      const resp = await fetch(url, { cache: 'no-store' });
       const ct = resp.headers.get('content-type') || '';
       if (!resp.ok) {
         return { data: null, error: `${label}: HTTP ${resp.status}` };
@@ -544,38 +560,40 @@ export async function syncAllMockTestsFromSources(options?: { throwOnError?: boo
     }
   };
 
-  // 2. Always fetch from Express/Worker Server DB, Cloudflare D1, and Firebase RTDB in parallel
-  const [bkRes, d1Res, fbRes] = await Promise.all([
+  // Fetch exclusively from Cloudflare D1 endpoints (no Firebase RTDB reads)
+  const [bkRes, d1Res] = await Promise.all([
     safeFetchJson(resolveApiUrl('/api/db/mock-tests'), '/api/db/mock-tests'),
-    safeFetchJson(resolveApiUrl('/api/d1/tests'), '/api/d1/tests'),
-    safeFetchJson(`${FIREBASE_RTDB_BASE}/mock_tests.json`, 'Firebase RTDB')
+    safeFetchJson(resolveApiUrl('/api/d1/tests'), '/api/d1/tests')
   ]);
 
   const errors: string[] = [];
   if (bkRes.error) errors.push(bkRes.error);
   if (d1Res.error) errors.push(d1Res.error);
-  if (fbRes.error) errors.push(fbRes.error);
 
-  if (fbRes.data) {
-    const fbTests: MockTest[] = Array.isArray(fbRes.data)
-      ? fbRes.data.filter(Boolean)
-      : Object.values(fbRes.data);
-    mergeList(fbTests);
-  }
+  const gotAuthoritativeD1 =
+    Boolean(bkRes.data && Array.isArray(bkRes.data.tests)) ||
+    Boolean(d1Res.data && Array.isArray(d1Res.data.tests));
 
   if (d1Res.data && Array.isArray(d1Res.data.tests)) {
     mergeList(d1Res.data.tests);
   }
-
   if (bkRes.data && Array.isArray(bkRes.data.tests)) {
     mergeList(bkRes.data.tests);
   }
 
-  const allAuthoritativeFailed = Boolean(bkRes.error && d1Res.error && fbRes.error);
+  // Only fall back to local IndexedDB cache when BOTH Cloudflare D1 endpoints failed
+  if (!gotAuthoritativeD1) {
+    try {
+      const fromIdb = await idbGetTests();
+      if (fromIdb && fromIdb.length > 0) {
+        mergeList(fromIdb);
+      }
+    } catch {}
+  }
+
+  const allAuthoritativeFailed = !gotAuthoritativeD1;
   lastMockTestsSyncError = allAuthoritativeFailed
-    ? `Unable to synchronize tests (${errors.join('; ')})`
-    : bkRes.error && d1Res.error
-    ? `Backend & D1 sync warning (${bkRes.error}; ${d1Res.error})`
+    ? `Unable to synchronize tests from Cloudflare D1 (${errors.join('; ')})`
     : null;
 
   if (allAuthoritativeFailed && options?.throwOnError) {
@@ -593,12 +611,8 @@ export async function syncAllMockTestsFromSources(options?: { throwOnError?: boo
     })
     .map(sanitizeTestMetadata);
 
-  // Ensure verified Gold-Standard Test 8 is present if store is otherwise empty
-  if (cleanTests.length === 0) {
-    cleanTests.push({ ...GOLD_STANDARD_TEST_8_INFO, id: 'cbt-gold-test-08', isPurchased: true, status: 'published' });
-  }
-
-  if (cleanTests.length > 0) {
+  // When D1 responded authoritatively, always overwrite local caches cleanly (even if fewer tests remain!)
+  if (gotAuthoritativeD1) {
     if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
       try {
         localStorage.setItem(MOCK_TESTS_STORAGE_KEY, JSON.stringify(cleanTests));
@@ -607,7 +621,13 @@ export async function syncAllMockTestsFromSources(options?: { throwOnError?: boo
     idbSaveTests(cleanTests).catch(() => {});
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent('neetmbbs_mock_tests_updated', {
-        detail: { fromServer: !allAuthoritativeFailed, syncError: lastMockTestsSyncError }
+        detail: { fromServer: true, syncError: null }
+      }));
+    }
+  } else if (cleanTests.length > 0) {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('neetmbbs_mock_tests_updated', {
+        detail: { fromServer: false, syncError: lastMockTestsSyncError }
       }));
     }
   }
@@ -638,19 +658,7 @@ export function saveStoredMockPurchase(purchase: MockTestPurchase) {
         window.dispatchEvent(new Event('neetmbbs_mock_purchases_updated'));
       }
 
-      // Sync to Firebase RTDB
-      try {
-        if (rtdb && purchase.id) {
-          rtdbSet(ref(rtdb, `mock_purchases/${purchase.id}`), cleanForFirebase(purchase)).catch(() => {});
-        }
-        if (typeof fetch !== 'undefined' && purchase.id) {
-          fetch(`${FIREBASE_RTDB_BASE}/mock_purchases/${purchase.id}.json`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(cleanForFirebase(purchase))
-          }).catch(() => {});
-        }
-      } catch (e) {}
+      // Cloudflare D1 is the authoritative database; legacy Firebase RTDB writes disabled.
     }
   } catch (e) {
     console.error('Error saving mock purchase:', e);
@@ -705,19 +713,7 @@ export function saveMockTestPricingPackages(pricing: Partial<MockTestPackagePric
       }).catch(() => {});
     }
 
-    // Sync to Firebase RTDB
-    try {
-      if (rtdb) {
-        rtdbSet(ref(rtdb, 'mock_test_packages_pricing'), cleanForFirebase(updated)).catch(() => {});
-      }
-      if (typeof fetch !== 'undefined') {
-        fetch(`${FIREBASE_RTDB_BASE}/mock_test_packages_pricing.json`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cleanForFirebase(updated))
-        }).catch(() => {});
-      }
-    } catch (e) {}
+    // Cloudflare D1 is the authoritative database; legacy Firebase RTDB writes disabled.
   } catch (e) {
     console.error('Error saving mock test pricing packages:', e);
   }
@@ -866,19 +862,7 @@ export function saveStoredMockAttempt(attempt: MockTestAttempt) {
       } catch (err) {}
     }
 
-    // Sync to Firebase RTDB
-    try {
-      if (rtdb && attempt.id) {
-        rtdbSet(ref(rtdb, `mock_attempts/${attempt.id}`), cleanForFirebase(attempt)).catch(() => {});
-      }
-      if (typeof fetch !== 'undefined' && attempt.id) {
-        fetch(`${FIREBASE_RTDB_BASE}/mock_attempts/${attempt.id}.json`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(cleanForFirebase(attempt))
-        }).catch(() => {});
-      }
-    } catch (e) {}
+    // Cloudflare D1 is the authoritative database; legacy Firebase RTDB writes disabled.
   } catch (e) {
     console.error('Error saving mock attempt:', e);
   }
