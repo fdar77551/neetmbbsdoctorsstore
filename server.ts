@@ -1642,11 +1642,17 @@ app.post("/api/r2/upload-binary-pdf", upload.single("file"), async (req, res) =>
 });
 
 // 3B. Cloudflare R2 Standard Base64 Image Upload API (handles JSON & multipart forms)
-app.post(["/api/r2/upload", "/api/r2/upload-base64"], upload.any(), async (req, res) => {
+app.post(["/api/upload", "/api/r2/upload", "/api/r2/upload-base64"], upload.any(), async (req, res) => {
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const filename = req.body?.filename || (req.files && Array.isArray(req.files) && req.files[0]?.originalname) || `upload-${Date.now()}`;
-    const contentType = req.body?.contentType || (req.files && Array.isArray(req.files) && req.files[0]?.mimetype) || "image/jpeg";
-    const folder = req.body?.folder || "products";
+    const contentType = String(req.body?.contentType || (req.files && Array.isArray(req.files) && req.files[0]?.mimetype) || "image/jpeg").toLowerCase();
+    const folder = String(req.body?.folder || "products").replace(/\.\./g, "").replace(/[^a-zA-Z0-9._-]/g, "_") || "uploads";
+
+    const allowedMimes = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif", "application/pdf"]);
+    if (!allowedMimes.has(contentType)) {
+      return res.status(400).json({ success: false, error: `Unsupported file type "${contentType}". Allowed: JPG, PNG, WebP, GIF, PDF.` });
+    }
 
     let fileBuffer: Buffer | null = null;
     if (req.files && Array.isArray(req.files) && req.files.length > 0 && req.files[0].buffer) {
@@ -1660,12 +1666,16 @@ app.post(["/api/r2/upload", "/api/r2/upload-base64"], upload.any(), async (req, 
     }
 
     if (!fileBuffer || fileBuffer.length === 0) {
-      return res.status(400).json({ error: "File data or base64Data is required" });
+      return res.status(400).json({ success: false, error: "File data or base64Data is required" });
+    }
+    const maxBytes = contentType === "application/pdf" ? 40 * 1024 * 1024 : 8 * 1024 * 1024;
+    if (fileBuffer.length > maxBytes) {
+      return res.status(400).json({ success: false, error: `File too large. Max allowed is ${contentType === "application/pdf" ? "40 MB" : "8 MB"}.` });
     }
 
     const mimeType = contentType || "image/jpeg";
     const safeFolder = folder || "products";
-    const objectKey = `${safeFolder}/${Date.now()}-${filename.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
+    const objectKey = `${safeFolder}/${Date.now()}-${String(filename).replace(/\.\./g, "").replace(/[^a-zA-Z0-9.-]/g, "_")}`;
 
     // Cache locally so it is guaranteed to serve instantly via proxy
     fileBufferCache.set(objectKey, { buffer: fileBuffer, contentType: mimeType });
@@ -3800,6 +3810,7 @@ const DEFAULT_FREE_TRIAL_SERVER_CONFIG = {
   badgeLabel: "FREE ACCESS",
   ctaText: "START FREE TEST",
   bannerImageUrl: "",
+  bannerObjectPosition: "50% 50%",
   durationOverrideMinutes: null as number | null,
   frequency: "once_per_session",
   attemptPolicy: "unlimited",
@@ -3807,18 +3818,32 @@ const DEFAULT_FREE_TRIAL_SERVER_CONFIG = {
   warning: null as string | null
 };
 
+const CANONICAL_SITE_SERVER = "https://neetmbbsdoctors.site";
+const DEFAULT_SEO_SERVER_CONFIG = {
+  gscVerificationCode: "",
+  defaultTitle: "NEET MBBS Doctors – Mock Tests, Books & PDFs",
+  defaultDescription: "Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.",
+  defaultOgImage: `${CANONICAL_SITE_SERVER}/logo.svg`
+};
+
+function escapeXmlServer(s: string): string {
+  return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+}
+
 function getFreeTrialStateServer(db: DatabaseSchema) {
   const config: any = { ...DEFAULT_FREE_TRIAL_SERVER_CONFIG, ...(db.free_trial_config || {}) };
   let warning: string | null = config.warning || null;
   let selectedTest: any = null;
   let available = false;
+  let status: "ACTIVE" | "DISABLED" | "TEST_UNAVAILABLE" = "DISABLED";
 
   if (config.selectedTestId) {
     const tests = Array.isArray(db.mock_tests) ? db.mock_tests : [];
     selectedTest = tests.find((t: any) => t.id === config.selectedTestId) || null;
     if (!selectedTest) {
       warning = `Selected free trial test ("${config.selectedTestId}") was deleted or not found. Popup automatically disabled.`;
-      if (config.enabled) {
+      status = "TEST_UNAVAILABLE";
+      if (config.enabled || !config.autoDisabled) {
         config.enabled = false;
         config.autoDisabled = true;
         config.warning = warning;
@@ -3827,7 +3852,8 @@ function getFreeTrialStateServer(db: DatabaseSchema) {
       }
     } else if (selectedTest.status === "draft" || selectedTest.visibility === "draft" || selectedTest.visibility === "unlisted") {
       warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
-      if (config.enabled) {
+      status = "TEST_UNAVAILABLE";
+      if (config.enabled || !config.autoDisabled) {
         config.enabled = false;
         config.autoDisabled = true;
         config.warning = warning;
@@ -3838,25 +3864,123 @@ function getFreeTrialStateServer(db: DatabaseSchema) {
       const qs = (db.mock_questions && db.mock_questions[selectedTest.id]) || [];
       if (qs.length === 0) {
         warning = `Selected free trial test ("${selectedTest.title}") currently has 0 saved questions. Upload or attach questions before enabling.`;
+        status = "TEST_UNAVAILABLE";
       } else {
         selectedTest = { ...selectedTest, totalQuestions: qs.length || selectedTest.totalQuestions, questionsCount: qs.length };
         warning = null;
         if (config.enabled) {
           available = true;
+          status = "ACTIVE";
           config.autoDisabled = false;
           config.warning = null;
+        } else {
+          status = "DISABLED";
         }
       }
     }
   } else if (config.enabled) {
     warning = "No test is selected for the Free Trial Popup. Popup automatically disabled.";
+    status = "TEST_UNAVAILABLE";
     config.enabled = false;
     config.autoDisabled = true;
     config.warning = warning;
+  } else {
+    warning = null;
+    status = "DISABLED";
   }
 
-  return { config: { ...config, warning }, test: selectedTest, available, warning };
+  return { config: { ...config, warning, status }, test: selectedTest, available, status, warning };
 }
+
+app.get("/robots.txt", (_req, res) => {
+  res.setHeader("Content-Type", "text/plain; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300");
+  return res.send(
+    `# Robots.txt for NEET MBBS Doctors (${CANONICAL_SITE_SERVER})\nUser-agent: *\nAllow: /\nAllow: /mock-tests\nAllow: /pdfs\nAllow: /books\nAllow: /neet-pass\nAllow: /course\nAllow: /assets/\nAllow: /favicon.svg\nAllow: /logo.svg\nAllow: /api/r2/file/\n\nDisallow: /admin\nDisallow: /admin/\nDisallow: /login\nDisallow: /signup\nDisallow: /account\nDisallow: /profile\nDisallow: /orders\nDisallow: /wishlist\nDisallow: /cart\nDisallow: /checkout\nDisallow: /api/db/\nDisallow: /api/free-trial/authorize\nDisallow: /api/free-trial/attempts\nDisallow: /api/parser2/\nDisallow: /api/telegram/\nDisallow: /api/upload\nDisallow: /api/r2/upload\nDisallow: /api/r2/delete\n\nSitemap: ${CANONICAL_SITE_SERVER}/sitemap.xml\n`
+  );
+});
+
+app.get("/sitemap.xml", (_req, res) => {
+  const db = loadDatabase();
+  const today = new Date().toISOString().slice(0, 10);
+  const seen = new Set<string>();
+  const rows: string[] = [];
+  const push = (p: string, dt?: string, cf = "weekly", pr = "0.8") => {
+    const loc = `${CANONICAL_SITE_SERVER}${p.startsWith("/") ? p : `/${p}`}`;
+    if (seen.has(loc)) return;
+    seen.add(loc);
+    const lm = dt && !Number.isNaN(Date.parse(dt)) ? new Date(dt).toISOString().slice(0, 10) : today;
+    rows.push(`  <url>\n    <loc>${escapeXmlServer(loc)}</loc>\n    <lastmod>${lm}</lastmod>\n    <changefreq>${cf}</changefreq>\n    <priority>${pr}</priority>\n  </url>`);
+  };
+  push("/", today, "daily", "1.0");
+  push("/mock-tests", today, "daily", "0.95");
+  push("/books", today, "daily", "0.9");
+  push("/pdfs", today, "daily", "0.9");
+  push("/neet-pass", today, "weekly", "0.85");
+  push("/course", today, "weekly", "0.85");
+  for (const t of db.mock_tests || []) {
+    if (!t?.id || /^__(TMP|AUDIT)/i.test(String(t.title || "")) || /^__(tmp|audit)/i.test(String(t.id))) continue;
+    if (t.status !== "published" || t.visibility === "draft" || t.visibility === "unlisted") continue;
+    push(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, "weekly", "0.78");
+  }
+  for (const p of db.products || []) {
+    if (!p?.id || !isProductPubliclyVisible(p)) continue;
+    push(`/?productId=${encodeURIComponent(p.id)}`, p.updatedAt || p.createdAt, "weekly", "0.7");
+  }
+  res.setHeader("Content-Type", "application/xml; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=300");
+  return res.send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${rows.join("\n")}\n</urlset>\n`);
+});
+
+app.get("/api/seo-config", (_req, res) => {
+  setNoCacheHeaders(res);
+  const db = loadDatabase();
+  const saved = (db as any).seo_config || {};
+  return res.json({ success: true, config: { ...DEFAULT_SEO_SERVER_CONFIG, ...saved } });
+});
+
+app.post("/api/seo-config", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  const db = loadDatabase();
+  const body = req.body || {};
+  const rawTok = String(body.gscVerificationCode || "").trim();
+  const m = rawTok.match(/content\s*=\s*["']([^"']+)["']/i);
+  const cleanTok = (m ? m[1] : rawTok).replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 128);
+  (db as any).seo_config = {
+    gscVerificationCode: cleanTok,
+    defaultTitle: String(body.defaultTitle || DEFAULT_SEO_SERVER_CONFIG.defaultTitle).trim().slice(0, 100),
+    defaultDescription: String(body.defaultDescription || DEFAULT_SEO_SERVER_CONFIG.defaultDescription).trim().slice(0, 220),
+    defaultOgImage: String(body.defaultOgImage || DEFAULT_SEO_SERVER_CONFIG.defaultOgImage).trim().slice(0, 400),
+    updatedAt: new Date().toISOString()
+  };
+  saveDatabase(db);
+  return res.json({ success: true, config: (db as any).seo_config });
+});
+
+app.post("/api/r2/delete", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  return res.json({ success: true, deleted: false, message: "Local dev mode: R2 deletion runs natively on Cloudflare Workers." });
+});
+
+app.post("/api/db/health-probe", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  const t0 = Date.now();
+  let d1Ok = false;
+  try {
+    const db = loadDatabase();
+    d1Ok = Boolean(db && Array.isArray(db.products));
+  } catch {}
+  return res.json({
+    success: d1Ok,
+    d1: { ok: d1Ok, latencyMs: Date.now() - t0, error: d1Ok ? null : "Failed to read local database" },
+    r2: { ok: Boolean(r2Client), latencyMs: 0, error: r2Client ? null : "R2 client not configured in local sandbox (active on Cloudflare Worker)" },
+    totalMs: Date.now() - t0,
+    timestamp: new Date().toISOString()
+  });
+});
 
 app.put("/api/db/mock-tests/:id", (req, res) => {
   setNoCacheHeaders(res);
@@ -3913,12 +4037,38 @@ app.get("/api/free-trial", (_req, res) => {
   }
 });
 
+app.delete("/api/free-trial", (req, res) => {
+  setNoCacheHeaders(res);
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
+  const db = loadDatabase();
+  db.free_trial_config = {
+    ...DEFAULT_FREE_TRIAL_SERVER_CONFIG,
+    enabled: false,
+    selectedTestId: null,
+    bannerImageUrl: "",
+    bannerObjectPosition: "50% 50%",
+    autoDisabled: false,
+    warning: null,
+    status: "DISABLED",
+    updatedAt: new Date().toISOString()
+  };
+  saveDatabase(db);
+  return res.json({ success: true, config: db.free_trial_config, test: null, available: false, status: "DISABLED", warning: null });
+});
+
 app.post("/api/free-trial", (req, res) => {
   setNoCacheHeaders(res);
   if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
     const body = req.body || {};
+    const rawBanner = String(body.bannerImageUrl || "").trim();
+    if (rawBanner.startsWith("blob:") || rawBanner.startsWith("data:")) {
+      return res.status(400).json({
+        success: false,
+        error: "Temporary browser blob or base64 image URLs cannot be saved. Upload the image to Cloudflare R2 first."
+      });
+    }
     const selectedTestId = body.selectedTestId ? String(body.selectedTestId).trim() : null;
     let enabled = Boolean(body.enabled);
     let warning: string | null = null;
@@ -3958,7 +4108,8 @@ app.post("/api/free-trial", (req, res) => {
       promoDescription: String(body.promoDescription || DEFAULT_FREE_TRIAL_SERVER_CONFIG.promoDescription).slice(0, 400),
       badgeLabel: String(body.badgeLabel || DEFAULT_FREE_TRIAL_SERVER_CONFIG.badgeLabel).slice(0, 40),
       ctaText: String(body.ctaText || DEFAULT_FREE_TRIAL_SERVER_CONFIG.ctaText).slice(0, 50),
-      bannerImageUrl: String(body.bannerImageUrl || DEFAULT_FREE_TRIAL_SERVER_CONFIG.bannerImageUrl).slice(0, 500),
+      bannerImageUrl: rawBanner.slice(0, 500),
+      bannerObjectPosition: String(body.bannerObjectPosition || "50% 50%").replace(/[^0-9%.\s]/g, "").trim() || "50% 50%",
       durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
       frequency: allowedFreq.has(body.frequency) ? body.frequency : "once_per_session",
       attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : "unlimited",
@@ -6994,7 +7145,8 @@ app.get("/api/ai/benchmark-test-8", async (req, res) => {
 });
 
 // Seed Gold-Standard Test 08 directly into Database
-app.post("/api/ai/seed-gold-standard-test-8", async (_req, res) => {
+app.post("/api/ai/seed-gold-standard-test-8", async (req, res) => {
+  if (!requireAdminIfIdentifiedServer(req, res)) return;
   try {
     const db = loadDatabase();
     if (!db.mock_tests) db.mock_tests = [];

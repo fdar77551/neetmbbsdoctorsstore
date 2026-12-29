@@ -647,6 +647,7 @@ export interface MockTestAttempt {
 
 export type FreeTrialFrequency = 'every_visit' | 'once_per_session' | 'once_per_day';
 export type FreeTrialAttemptPolicy = 'unlimited' | 'once_per_user' | 'once_per_day';
+export type FreeTrialStatus = 'ACTIVE' | 'DISABLED' | 'TEST_UNAVAILABLE';
 
 export interface FreeTrialConfig {
   enabled: boolean;
@@ -656,11 +657,22 @@ export interface FreeTrialConfig {
   badgeLabel: string;
   ctaText: string;
   bannerImageUrl: string;
+  bannerObjectPosition?: string;
   durationOverrideMinutes?: number | null;
   frequency: FreeTrialFrequency;
   attemptPolicy: FreeTrialAttemptPolicy;
+  status?: FreeTrialStatus;
   autoDisabled?: boolean;
   warning?: string | null;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface SeoConfig {
+  gscVerificationCode: string;
+  defaultTitle: string;
+  defaultDescription: string;
+  defaultOgImage: string;
   updatedAt?: string;
   updatedBy?: string;
 }

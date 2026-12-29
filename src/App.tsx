@@ -78,10 +78,12 @@ import {
   DEFAULT_FREE_TRIAL_CONFIG,
   authorizeFreeTrialStart,
   fetchFreeTrialState,
+  fetchSeoConfig,
   markFreeTrialPopupDismissed,
   recordFreeTrialAttempt,
   shouldShowFreeTrialPopup
 } from './lib/freeTrialData';
+import { applyGscVerificationMeta, updatePageSeo } from './lib/seo';
 
 export default function App() {
   // Navigation & View States
@@ -520,6 +522,22 @@ export default function App() {
     }
     window.scrollTo({ top: 0, behavior: 'instant' });
   };
+
+  // Sync dynamic page-level SEO metadata on every route change
+  useEffect(() => {
+    updatePageSeo(currentScreen);
+  }, [currentScreen]);
+
+  // Apply saved Google Search Console verification meta tag (if configured by admin)
+  useEffect(() => {
+    fetchSeoConfig()
+      .then((res) => {
+        if (res.success && res.config?.gscVerificationCode) {
+          applyGscVerificationMeta(res.config.gscVerificationCode);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Auto-load & show Free Trial popup on Home and Mock Tests screens only
   useEffect(() => {

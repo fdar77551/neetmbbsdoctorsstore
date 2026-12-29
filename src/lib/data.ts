@@ -81,7 +81,7 @@ export const DEFAULT_STORE_CONFIG: StoreConfig = {
   telegramLink: "https://t.me/neetmbbsdoctors",
   hardcopyCardImage: "",
   softcopyCardImage: "",
-  websiteUrl: "https://neetmbbsdoctorsstore.com",
+  websiteUrl: "https://neetmbbsdoctors.site",
   companyLegalName: "NCERTify Master Tests & Med Books PVT LTD",
   gstin: "07AABCN8891P1ZX",
   storeAddress: "Medical Enclave, Central Educational District, New Delhi - 110001"

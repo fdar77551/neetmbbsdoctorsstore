@@ -2,6 +2,7 @@ import {
   FreeTrialAttempt,
   FreeTrialConfig,
   MockTest,
+  SeoConfig,
   UserProfile
 } from '../types';
 import { getAdminRequestHeaders } from './firebase';
@@ -16,22 +17,54 @@ export const DEFAULT_FREE_TRIAL_CONFIG: FreeTrialConfig = {
   promoDescription: 'Experience our real NTA-style NEET CBT examination platform with full timer, question palette, mark for review, and instant score analysis.',
   badgeLabel: 'FREE ACCESS',
   ctaText: 'START FREE TEST',
-  bannerImageUrl: DEFAULT_FREE_TRIAL_BANNER,
+  bannerImageUrl: '',
+  bannerObjectPosition: '50% 50%',
   durationOverrideMinutes: null,
   frequency: 'once_per_session',
   attemptPolicy: 'unlimited',
+  status: 'DISABLED',
   autoDisabled: false,
   warning: null
 };
 
-const POPUP_SESSION_KEY = 'neetmbbs_free_trial_seen_session_v1';
-const POPUP_DAILY_KEY = 'neetmbbs_free_trial_seen_day_v1';
+export const DEFAULT_SEO_CONFIG: SeoConfig = {
+  gscVerificationCode: '',
+  defaultTitle: 'NEET MBBS Doctors – Mock Tests, Books & PDFs',
+  defaultDescription: 'Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.',
+  defaultOgImage: 'https://neetmbbsdoctors.site/logo.svg'
+};
+
+const POPUP_SESSION_KEY = 'neetmbbs_free_trial_seen_session_v2';
+const POPUP_DAILY_KEY = 'neetmbbs_free_trial_seen_day_v2';
+
+// Lightweight in-memory diagnostics for Admin Health Check panel
+let failedApiRequestsCount = 0;
+let lastSuccessfulSyncIso: string | null = null;
+let lastFailedApiInfo: string | null = null;
+
+function trackApiResult(ok: boolean, label?: string) {
+  if (ok) {
+    lastSuccessfulSyncIso = new Date().toISOString();
+  } else {
+    failedApiRequestsCount += 1;
+    lastFailedApiInfo = `${label || 'API request'} failed at ${new Date().toLocaleTimeString()}`;
+  }
+}
+
+export function getApiDiagnostics() {
+  return {
+    failedRequests: failedApiRequestsCount,
+    lastSuccessfulSync: lastSuccessfulSyncIso,
+    lastFailure: lastFailedApiInfo
+  };
+}
 
 export interface FreeTrialPayloadResponse {
   success: boolean;
   config: FreeTrialConfig;
   test: MockTest | null;
   available: boolean;
+  status?: 'ACTIVE' | 'DISABLED' | 'TEST_UNAVAILABLE';
   warning?: string | null;
   error?: string;
 }
@@ -46,6 +79,42 @@ export interface FreeTrialAuthorizeResponse {
   alreadyAttempted?: boolean;
 }
 
+/**
+ * Fetches mock tests STRICTLY from the production database API (/api/db/mock-tests),
+ * with zero localStorage or legacy RTDB ghost merging, so Admin can only pick real DB tests.
+ */
+export async function fetchProductionMockTestsForTrial(): Promise<{
+  success: boolean;
+  tests: MockTest[];
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/db/mock-tests', {
+      cache: 'no-store',
+      headers: getAdminRequestHeaders()
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      trackApiResult(false, `GET /api/db/mock-tests (${resp.status})`);
+      return {
+        success: false,
+        tests: [],
+        error: data?.error || `Failed to load mock tests from database (HTTP ${resp.status}).`
+      };
+    }
+    trackApiResult(true);
+    const list: MockTest[] = Array.isArray(data.tests) ? data.tests : [];
+    return { success: true, tests: list };
+  } catch (err: any) {
+    trackApiResult(false, 'GET /api/db/mock-tests');
+    return {
+      success: false,
+      tests: [],
+      error: err?.message || 'Network error loading mock tests from database.'
+    };
+  }
+}
+
 export async function fetchFreeTrialState(): Promise<FreeTrialPayloadResponse> {
   try {
     const resp = await fetch('/api/free-trial', {
@@ -54,28 +123,35 @@ export async function fetchFreeTrialState(): Promise<FreeTrialPayloadResponse> {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.success) {
+      trackApiResult(false, `GET /api/free-trial (${resp.status})`);
       return {
         success: false,
         config: { ...DEFAULT_FREE_TRIAL_CONFIG },
         test: null,
         available: false,
+        status: 'DISABLED',
         warning: data?.error || `Failed to load free trial settings (HTTP ${resp.status}).`,
         error: data?.error || `HTTP ${resp.status}`
       };
     }
+    trackApiResult(true);
+    const mergedConfig: FreeTrialConfig = { ...DEFAULT_FREE_TRIAL_CONFIG, ...(data.config || {}) };
     return {
       success: true,
-      config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(data.config || {}) },
+      config: mergedConfig,
       test: data.test || null,
       available: Boolean(data.available),
+      status: data.status || mergedConfig.status || (data.available ? 'ACTIVE' : mergedConfig.warning ? 'TEST_UNAVAILABLE' : 'DISABLED'),
       warning: data.warning || data.config?.warning || null
     };
   } catch (err: any) {
+    trackApiResult(false, 'GET /api/free-trial');
     return {
       success: false,
       config: { ...DEFAULT_FREE_TRIAL_CONFIG },
       test: null,
       available: false,
+      status: 'DISABLED',
       warning: null,
       error: err?.message || 'Network error loading free trial configuration.'
     };
@@ -85,6 +161,18 @@ export async function fetchFreeTrialState(): Promise<FreeTrialPayloadResponse> {
 export async function saveFreeTrialConfig(
   payload: Partial<FreeTrialConfig>
 ): Promise<FreeTrialPayloadResponse> {
+  // Guard: never send temporary blob: or data: URLs to the backend
+  const rawImg = String(payload.bannerImageUrl || '').trim();
+  if (rawImg.startsWith('blob:') || rawImg.startsWith('data:')) {
+    return {
+      success: false,
+      config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(payload as any) },
+      test: null,
+      available: false,
+      error: 'Please upload the image to Cloudflare R2 first. Temporary browser preview URLs cannot be saved.'
+    };
+  }
+
   try {
     const resp = await fetch('/api/free-trial', {
       method: 'POST',
@@ -97,6 +185,7 @@ export async function saveFreeTrialConfig(
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.success) {
+      trackApiResult(false, `POST /api/free-trial (${resp.status})`);
       return {
         success: false,
         config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(payload as any) },
@@ -105,14 +194,18 @@ export async function saveFreeTrialConfig(
         error: data?.error || `Failed to save free trial settings (HTTP ${resp.status}).`
       };
     }
+    trackApiResult(true);
+    const mergedConfig: FreeTrialConfig = { ...DEFAULT_FREE_TRIAL_CONFIG, ...(data.config || {}) };
     return {
       success: true,
-      config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(data.config || {}) },
+      config: mergedConfig,
       test: data.test || null,
       available: Boolean(data.available),
+      status: data.status || mergedConfig.status || (data.available ? 'ACTIVE' : mergedConfig.warning ? 'TEST_UNAVAILABLE' : 'DISABLED'),
       warning: data.warning || data.config?.warning || null
     };
   } catch (err: any) {
+    trackApiResult(false, 'POST /api/free-trial');
     return {
       success: false,
       config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(payload as any) },
@@ -120,6 +213,129 @@ export async function saveFreeTrialConfig(
       available: false,
       error: err?.message || 'Network error saving free trial settings.'
     };
+  }
+}
+
+export async function removeFreeTrialPopup(): Promise<{ success: boolean; config: FreeTrialConfig; error?: string }> {
+  try {
+    const resp = await fetch('/api/free-trial', {
+      method: 'DELETE',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders()
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      trackApiResult(false, `DELETE /api/free-trial (${resp.status})`);
+      return {
+        success: false,
+        config: { ...DEFAULT_FREE_TRIAL_CONFIG },
+        error: data?.error || `Failed to remove popup (HTTP ${resp.status}).`
+      };
+    }
+    trackApiResult(true);
+    return {
+      success: true,
+      config: { ...DEFAULT_FREE_TRIAL_CONFIG, ...(data.config || {}) }
+    };
+  } catch (err: any) {
+    trackApiResult(false, 'DELETE /api/free-trial');
+    return {
+      success: false,
+      config: { ...DEFAULT_FREE_TRIAL_CONFIG },
+      error: err?.message || 'Network error removing popup.'
+    };
+  }
+}
+
+export function uploadFreeTrialBannerWithProgress(
+  fileOrBlob: File | Blob,
+  filename: string,
+  onProgress?: (percent: number) => void
+): Promise<{ success: boolean; url?: string; key?: string; storage?: string; error?: string }> {
+  return new Promise((resolve) => {
+    const formData = new FormData();
+    formData.append('file', fileOrBlob, filename);
+    formData.append('folder', 'free-trial-banners');
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload', true);
+    const hdrs = getAdminRequestHeaders() as Record<string, string>;
+    Object.entries(hdrs).forEach(([k, v]) => {
+      if (v) xhr.setRequestHeader(k, String(v));
+    });
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      let data: any = {};
+      try {
+        data = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        trackApiResult(false, `POST /api/upload (${xhr.status})`);
+        return resolve({
+          success: false,
+          error: `Upload server returned non-JSON response (HTTP ${xhr.status}). Ensure Cloudflare Worker is redeployed.`
+        });
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.success && (data.url || data.publicUrl)) {
+        const uploadedUrl = String(data.url || data.publicUrl);
+        if (uploadedUrl.startsWith('blob:') || uploadedUrl.startsWith('data:')) {
+          trackApiResult(false, 'POST /api/upload (non-permanent url)');
+          return resolve({ success: false, error: 'Server returned a non-permanent URL instead of Cloudflare R2 storage URL.' });
+        }
+        if (onProgress) onProgress(100);
+        trackApiResult(true);
+        return resolve({
+          success: true,
+          url: uploadedUrl,
+          key: data.key,
+          storage: data.storage || 'cloudflare_r2'
+        });
+      }
+      trackApiResult(false, `POST /api/upload (${xhr.status})`);
+      resolve({
+        success: false,
+        error: data?.error || data?.message || `Upload failed with HTTP ${xhr.status}.`
+      });
+    };
+
+    xhr.onerror = () => {
+      trackApiResult(false, 'POST /api/upload (network)');
+      resolve({ success: false, error: 'Network error while uploading image to Cloudflare R2.' });
+    };
+
+    xhr.ontimeout = () => {
+      trackApiResult(false, 'POST /api/upload (timeout)');
+      resolve({ success: false, error: 'Upload timed out. Please try a smaller image or check your connection.' });
+    };
+
+    xhr.timeout = 45000;
+    xhr.send(formData);
+  });
+}
+
+export async function deleteUnreferencedR2File(urlOrKey: string): Promise<{ success: boolean; deleted?: boolean; error?: string }> {
+  if (!urlOrKey || !urlOrKey.includes('/api/r2/file/')) {
+    return { success: true, deleted: false };
+  }
+  try {
+    const resp = await fetch('/api/r2/delete', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAdminRequestHeaders()
+      },
+      body: JSON.stringify({ url: urlOrKey })
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { success: resp.ok && Boolean(data.success), deleted: Boolean(data.deleted), error: data.error };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error deleting file.' };
   }
 }
 
@@ -159,6 +375,7 @@ export async function authorizeFreeTrialStart(
       durationOverrideMinutes: data.durationOverrideMinutes ?? null
     };
   } catch (err: any) {
+    trackApiResult(false, 'POST /api/free-trial/authorize');
     return {
       success: false,
       authorized: false,
@@ -201,10 +418,13 @@ export async function fetchFreeTrialAttempts(testId?: string): Promise<{
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.success) {
+      trackApiResult(false, `GET /api/free-trial/attempts (${resp.status})`);
       return { success: false, attempts: [], error: data?.error || `HTTP ${resp.status}` };
     }
+    trackApiResult(true);
     return { success: true, attempts: Array.isArray(data.attempts) ? data.attempts : [] };
   } catch (err: any) {
+    trackApiResult(false, 'GET /api/free-trial/attempts');
     return { success: false, attempts: [], error: err?.message || 'Network error' };
   }
 }
@@ -214,16 +434,23 @@ export function getFreeTrialPopupKey(config: FreeTrialConfig, screen: string): s
 }
 
 export function shouldShowFreeTrialPopup(config: FreeTrialConfig | null, screen: string): boolean {
-  if (!config || !config.enabled || !config.selectedTestId || config.autoDisabled) return false;
+  if (!config || !config.enabled || !config.selectedTestId || config.autoDisabled || config.status === 'TEST_UNAVAILABLE') {
+    return false;
+  }
   if (typeof window === 'undefined') return false;
 
   const freq = config.frequency || 'once_per_session';
-  if (freq === 'every_visit') {
-    return true;
-  }
-
   const today = new Date().toISOString().slice(0, 10);
   const stamp = `${config.selectedTestId || 'none'}:${config.updatedAt || 'v1'}`;
+
+  // Even on 'every_visit', don't spam on every Home <-> Mock Tests switch inside the same tab load
+  if (freq === 'every_visit') {
+    try {
+      return sessionStorage.getItem(POPUP_SESSION_KEY) !== stamp;
+    } catch {
+      return true;
+    }
+  }
 
   if (freq === 'once_per_session') {
     try {
@@ -250,13 +477,13 @@ export function markFreeTrialPopupDismissed(config: FreeTrialConfig): void {
   const stamp = `${config.selectedTestId || 'none'}:${config.updatedAt || 'v1'}`;
   const today = new Date().toISOString().slice(0, 10);
 
-  if (config.frequency === 'once_per_session') {
-    try {
-      sessionStorage.setItem(POPUP_SESSION_KEY, stamp);
-    } catch {}
-  } else if (config.frequency === 'once_per_day') {
+  if (config.frequency === 'once_per_day') {
     try {
       localStorage.setItem(POPUP_DAILY_KEY, `${stamp}:${today}`);
+    } catch {}
+  } else {
+    try {
+      sessionStorage.setItem(POPUP_SESSION_KEY, stamp);
     } catch {}
   }
 }
@@ -269,10 +496,72 @@ export async function fetchDatabaseAuditReport(): Promise<{ success: boolean; au
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok || !data?.success) {
+      trackApiResult(false, `GET /api/db/audit (${resp.status})`);
       return { success: false, error: data?.error || `HTTP ${resp.status}` };
     }
+    trackApiResult(true);
     return { success: true, audit: data };
   } catch (err: any) {
+    trackApiResult(false, 'GET /api/db/audit');
     return { success: false, error: err?.message || 'Network error running audit' };
+  }
+}
+
+export async function runDatabaseHealthProbe(): Promise<{ success: boolean; probe?: any; error?: string }> {
+  try {
+    const resp = await fetch('/api/db/health-probe', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: getAdminRequestHeaders()
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      trackApiResult(false, `POST /api/db/health-probe (${resp.status})`);
+      return { success: false, error: data?.error || `HTTP ${resp.status}` };
+    }
+    trackApiResult(true);
+    return { success: true, probe: data };
+  } catch (err: any) {
+    trackApiResult(false, 'POST /api/db/health-probe');
+    return { success: false, error: err?.message || 'Network error running health probe' };
+  }
+}
+
+export async function fetchSeoConfig(): Promise<{ success: boolean; config: SeoConfig; error?: string }> {
+  try {
+    const resp = await fetch('/api/seo-config', {
+      cache: 'no-store'
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      return { success: false, config: { ...DEFAULT_SEO_CONFIG }, error: data?.error || `HTTP ${resp.status}` };
+    }
+    return { success: true, config: { ...DEFAULT_SEO_CONFIG, ...(data.config || {}) } };
+  } catch (err: any) {
+    return { success: false, config: { ...DEFAULT_SEO_CONFIG }, error: err?.message };
+  }
+}
+
+export async function saveSeoConfig(payload: Partial<SeoConfig>): Promise<{ success: boolean; config: SeoConfig; error?: string }> {
+  try {
+    const resp = await fetch('/api/seo-config', {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAdminRequestHeaders()
+      },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data?.success) {
+      trackApiResult(false, `POST /api/seo-config (${resp.status})`);
+      return { success: false, config: { ...DEFAULT_SEO_CONFIG, ...(payload as any) }, error: data?.error || `HTTP ${resp.status}` };
+    }
+    trackApiResult(true);
+    return { success: true, config: { ...DEFAULT_SEO_CONFIG, ...(data.config || {}) } };
+  } catch (err: any) {
+    trackApiResult(false, 'POST /api/seo-config');
+    return { success: false, config: { ...DEFAULT_SEO_CONFIG, ...(payload as any) }, error: err?.message || 'Network error saving SEO settings.' };
   }
 }

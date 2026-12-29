@@ -65,9 +65,12 @@ export const FreeTrialPopup: React.FC<FreeTrialPopupProps> = ({
   const rawBanner = config.bannerImageUrl?.trim() || '';
   const resolvedBanner = !rawBanner || rawBanner.startsWith('/src/')
     ? DEFAULT_FREE_TRIAL_BANNER
-    : rawBanner.startsWith('data:') || rawBanner.startsWith('http://') || rawBanner.startsWith('https://') || rawBanner.startsWith('/')
-      ? resolveImageUrl(rawBanner)
-      : DEFAULT_FREE_TRIAL_BANNER;
+    : rawBanner.startsWith('data:') || rawBanner.startsWith('blob:')
+      ? rawBanner
+      : rawBanner.startsWith('http://') || rawBanner.startsWith('https://') || rawBanner.startsWith('/')
+        ? resolveImageUrl(rawBanner)
+        : DEFAULT_FREE_TRIAL_BANNER;
+  const objectPos = config.bannerObjectPosition?.trim() || '50% 50%';
 
   return (
     <div
@@ -100,6 +103,7 @@ export const FreeTrialPopup: React.FC<FreeTrialPopupProps> = ({
               alt={test.title}
               referrerPolicy="no-referrer"
               onError={() => setImgFailed(true)}
+              style={{ objectPosition: objectPos }}
               className="w-full h-full object-cover"
             />
           ) : (

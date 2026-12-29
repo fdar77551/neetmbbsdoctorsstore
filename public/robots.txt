@@ -1,43 +1,35 @@
-# Robots.txt for NEET MBBS Doctors Store
-# Configured for Google Search Console, Googlebot, Bingbot & High-Yield Indexing
-
-User-agent: Googlebot
-Allow: /
-Allow: /mock-tests
-Allow: /neet-pass
-Allow: /course
-Allow: /course/class-10
-Allow: /course/class-9
-Allow: /course/class-8
-Allow: /course/class-7
-Allow: /course/class-6
-Allow: /api/invoice/
-Allow: /api/pdf/download/
-
-User-agent: Googlebot-Image
-Allow: /
-Allow: /sample_diagrams/
-Allow: /favicon.svg
-Allow: /logo.svg
-
-User-agent: Bingbot
-Allow: /
-Allow: /mock-tests
-Allow: /neet-pass
-Allow: /course
+# Robots.txt for NEET MBBS Doctors (https://neetmbbsdoctors.site)
+# Allow public pages and rendering assets; block private, admin, account, and internal API routes.
 
 User-agent: *
 Allow: /
 Allow: /mock-tests
+Allow: /pdfs
+Allow: /books
 Allow: /neet-pass
 Allow: /course
-Allow: /course/class-10
-Allow: /course/class-9
-Allow: /course/class-8
-Allow: /course/class-7
-Allow: /course/class-6
-Allow: /api/invoice/
-Allow: /api/pdf/download/
+Allow: /assets/
+Allow: /favicon.svg
+Allow: /logo.svg
+Allow: /api/r2/file/
 
-# Sitemap location for Google Search Console & Bing Webmaster Tools
-Sitemap: https://neetmbbsdoctorsstore.com/sitemap.xml
+Disallow: /admin
+Disallow: /admin/
+Disallow: /login
+Disallow: /signup
+Disallow: /account
+Disallow: /profile
+Disallow: /orders
+Disallow: /wishlist
+Disallow: /cart
+Disallow: /checkout
+Disallow: /api/db/
+Disallow: /api/free-trial/authorize
+Disallow: /api/free-trial/attempts
+Disallow: /api/parser2/
+Disallow: /api/telegram/
+Disallow: /api/upload
+Disallow: /api/r2/upload
+Disallow: /api/r2/delete
+
+Sitemap: https://neetmbbsdoctors.site/sitemap.xml

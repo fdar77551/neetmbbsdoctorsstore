@@ -1066,6 +1066,34 @@
       "s3Endpoint": "https://d715d090a75efd8790b9a6da1e2f42d4.r2.cloudflarestorage.com",
       "secretAccessKey": "20ddb02f48c59b9e1ae64dd1a164290e63396632633f0b49e2b5f310ba7fb79e",
       "storageMode": "proxy"
+    },
+    "storeConfig": {
+      "storeName": "NEET MBBS DOCTORS",
+      "tagline": "Most Trusted Platform for NEET Preparation",
+      "supportEmails": [
+        "neetmbbsdoctors.help@gmail.com",
+        "business.neetmbbsdoctors@gmail.com"
+      ],
+      "supportPhones": [
+        "+916397462104",
+        "+91 6397462104"
+      ],
+      "whatsappNumber": "+917302209808",
+      "whatsappUrl": "https://wa.me/917302209808",
+      "telegramUsername": "https://t.me/ncertifyneetonline",
+      "telegramLink": "",
+      "telegramUrl": "",
+      "instagramUrl": "https://www.instagram.com/neetmbbsdoctors",
+      "youtubeUrl": "https://youtube.com/@neetmbbsdoctors",
+      "hardcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580271269-1000084603.png",
+      "softcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580275402-1000084604.png",
+      "websiteUrl": "https://neetmbbsdoctorsstore.netlify.app/",
+      "companyLegalName": "NEET MBBS DOCTORS PRIVATE LIMITED",
+      "gstin": "01AABCN9876Q1Z5",
+      "storeAddress": "Bareilly , Uttar Pradesh , India ",
+      "hideDigitalPassSection": true,
+      "pdfSimpleLayout": true,
+      "hideCoursesSection": true
     }
   },
   "full_course_config": {

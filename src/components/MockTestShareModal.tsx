@@ -18,7 +18,7 @@ export const MockTestShareModal: React.FC<MockTestShareModalProps> = ({
   if (!isOpen || !test) return null;
 
   // Construct unique URL for the mock test
-  const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://neetmbbsdoctorsstore.com';
+  const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://neetmbbsdoctors.site';
   const shareUrl = `${baseUrl}/?testId=${encodeURIComponent(test.id)}`;
 
   const shareTitle = `${test.title} - NEET MBBS Doctors Store`;

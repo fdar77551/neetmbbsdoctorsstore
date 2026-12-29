@@ -22,10 +22,12 @@ export interface R2ObjectBody {
   size?: number;
   httpMetadata?: { contentType?: string; cacheControl?: string };
   writeHttpMetadata?(headers: Headers): void;
+  text(): Promise<string>;
 }
 
 export interface R2Bucket {
   get(key: string): Promise<R2ObjectBody | null>;
+  put(key: string, value: any, options?: { httpMetadata?: { contentType?: string; cacheControl?: string } }): Promise<any>;
   delete(keys: string | string[]): Promise<void>;
 }
 
@@ -547,7 +549,9 @@ async function purgeWorkerProductCache(requestUrl: URL): Promise<void> {
       `${origin}/api/db/products`,
       `${origin}/api/db/products?scope=public`,
       `${origin}/api/d1/products`,
-      `${origin}/api/d1/products?scope=public`
+      `${origin}/api/d1/products?scope=public`,
+      `${origin}/sitemap.xml`,
+      `${origin}/api/db/audit`
     ];
     await Promise.allSettled(urls.map(u => cache.delete(new Request(u))));
   } catch {}
@@ -1133,6 +1137,7 @@ const DEFAULT_FREE_TRIAL_WORKER_CONFIG = {
   badgeLabel: 'FREE ACCESS',
   ctaText: 'START FREE TEST',
   bannerImageUrl: '',
+  bannerObjectPosition: '50% 50%',
   durationOverrideMinutes: null as number | null,
   frequency: 'once_per_session',
   attemptPolicy: 'unlimited',
@@ -1140,23 +1145,221 @@ const DEFAULT_FREE_TRIAL_WORKER_CONFIG = {
   warning: null as string | null
 };
 
-async function getFreeTrialStateFromD1(db: D1Database) {
-  let stored = await getStoreConfigJson(db, 'free_trial_config');
-  if (!stored || typeof stored !== 'object') {
-    const rtdbCfg = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/config/free_trial_config.json`);
-    if (rtdbCfg && typeof rtdbCfg === 'object') stored = rtdbCfg;
+const CANONICAL_ORIGIN = 'https://neetmbbsdoctors.site';
+const DEFAULT_SEO_WORKER_CONFIG = {
+  gscVerificationCode: '',
+  defaultTitle: 'NEET MBBS Doctors – Mock Tests, Books & PDFs',
+  defaultDescription: 'Prepare for NEET UG with timed CBT mock tests, NCERT-aligned hardcopy books, solved PYQs, and instant PDF study notes at neetmbbsdoctors.site.',
+  defaultOgImage: `${CANONICAL_ORIGIN}/logo.svg`
+};
+
+function escapeXml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeHtmlAttr(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function extractSafeGscToken(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const m = trimmed.match(/content\s*=\s*["']([^"']+)["']/i);
+  const val = m ? m[1].trim() : trimmed;
+  return val.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 128);
+}
+
+function isInternalTempTest(t: any): boolean {
+  const title = String(t?.title || '');
+  const id = String(t?.id || '');
+  return /^__(TMP|AUDIT)/i.test(title) || /^__(tmp|audit)/i.test(id);
+}
+
+function buildRobotsTxt(): string {
+  return `# Robots.txt for NEET MBBS Doctors (${CANONICAL_ORIGIN})
+User-agent: *
+Allow: /
+Allow: /mock-tests
+Allow: /pdfs
+Allow: /books
+Allow: /neet-pass
+Allow: /course
+Allow: /assets/
+Allow: /favicon.svg
+Allow: /logo.svg
+Allow: /api/r2/file/
+
+Disallow: /admin
+Disallow: /admin/
+Disallow: /login
+Disallow: /signup
+Disallow: /account
+Disallow: /profile
+Disallow: /orders
+Disallow: /wishlist
+Disallow: /cart
+Disallow: /checkout
+Disallow: /api/db/
+Disallow: /api/free-trial/authorize
+Disallow: /api/free-trial/attempts
+Disallow: /api/parser2/
+Disallow: /api/telegram/
+Disallow: /api/upload
+Disallow: /api/r2/upload
+Disallow: /api/r2/delete
+
+Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml
+`;
+}
+
+async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
+  const today = new Date().toISOString().slice(0, 10);
+  const seen = new Set<string>();
+  const entries: Array<{ loc: string; lastmod: string; changefreq: string; priority: string }> = [];
+
+  const addEntry = (pathOrUrl: string, rawDate?: string, changefreq = 'weekly', priority = '0.8') => {
+    const loc = pathOrUrl.startsWith('http') ? pathOrUrl : `${CANONICAL_ORIGIN}${pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`}`;
+    if (seen.has(loc)) return;
+    seen.add(loc);
+    const parsedDate = rawDate && !Number.isNaN(Date.parse(rawDate)) ? new Date(rawDate).toISOString().slice(0, 10) : today;
+    entries.push({ loc, lastmod: parsedDate, changefreq, priority });
+  };
+
+  // Core public routes
+  addEntry('/', today, 'daily', '1.0');
+  addEntry('/mock-tests', today, 'daily', '0.95');
+  addEntry('/books', today, 'daily', '0.9');
+  addEntry('/pdfs', today, 'daily', '0.9');
+  addEntry('/neet-pass', today, 'weekly', '0.85');
+  addEntry('/course', today, 'weekly', '0.85');
+
+  try {
+    const [products, tests, categories] = await Promise.all([
+      getAllProductsFromD1(db, false).catch(() => []),
+      getAllTestsFromD1(db).catch(() => []),
+      getCategoriesFromD1(db).catch(() => [])
+    ]);
+
+    for (const c of categories) {
+      if (c?.isVisible === false || !c?.slug) continue;
+      addEntry(`/mock-tests?category=${encodeURIComponent(c.slug)}`, c.updatedAt || c.createdAt, 'weekly', '0.8');
+    }
+
+    for (const t of tests) {
+      if (!t?.id || isInternalTempTest(t)) continue;
+      if (t.status !== 'published' || t.visibility === 'draft' || t.visibility === 'unlisted') continue;
+      addEntry(`/mock-tests?testId=${encodeURIComponent(t.id)}`, t.updatedAt || t.createdAt, 'weekly', '0.78');
+    }
+
+    const catSeen = new Set<string>();
+    for (const p of products) {
+      if (!p?.id || !isProductPubliclyVisible(p)) continue;
+      if (p.category && !catSeen.has(String(p.category))) {
+        catSeen.add(String(p.category));
+        addEntry(`/?category=${encodeURIComponent(String(p.category))}`, p.updatedAt || p.createdAt, 'weekly', '0.75');
+      }
+      addEntry(`/?productId=${encodeURIComponent(String(p.id))}`, p.updatedAt || p.createdAt, 'weekly', '0.7');
+    }
+  } catch (e) {
+    console.warn('Sitemap dynamic fetch fallback:', e);
   }
-  const config: any = { ...DEFAULT_FREE_TRIAL_WORKER_CONFIG, ...(stored || {}) };
+
+  const urlsXml = entries
+    .map(
+      (e) =>
+        `  <url>\n    <loc>${escapeXml(e.loc)}</loc>\n    <lastmod>${escapeXml(e.lastmod)}</lastmod>\n    <changefreq>${e.changefreq}</changefreq>\n    <priority>${e.priority}</priority>\n  </url>`
+    )
+    .join('\n');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlsXml}\n</urlset>\n`;
+}
+
+function getSsrRouteSeo(pathname: string, defaults: typeof DEFAULT_SEO_WORKER_CONFIG) {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  const privatePrefixes = ['/admin', '/login', '/signup', '/account', '/profile', '/orders', '/wishlist', '/cart', '/checkout', '/mock-tests/cbt', '/mock-tests/result'];
+  const isPrivate = privatePrefixes.some((p) => clean === p || clean.startsWith(`${p}/`));
+  if (isPrivate) {
+    return {
+      title: 'NEET MBBS Doctors',
+      description: defaults.defaultDescription,
+      canonical: `${CANONICAL_ORIGIN}${clean}`,
+      robots: 'noindex, nofollow',
+      ogImage: defaults.defaultOgImage,
+      breadcrumb: null as string | null
+    };
+  }
+  const map: Record<string, { title: string; description: string; breadcrumb: string | null }> = {
+    '/': { title: defaults.defaultTitle, description: defaults.defaultDescription, breadcrumb: null },
+    '/mock-tests': {
+      title: 'NEET CBT Mock Tests – Timed Online Practice',
+      description: 'Attempt realistic NTA-style NEET UG CBT mock tests with live timer, question palette, negative marking, and instant score analysis.',
+      breadcrumb: 'Mock Tests'
+    },
+    '/pdfs': {
+      title: 'NEET PDF Study Notes & Solved PYQs – Instant Access',
+      description: 'Explore high-yield NEET Biology, Physics, and Chemistry PDF notes, formula sheets, and solved previous year papers.',
+      breadcrumb: 'PDF Notes'
+    },
+    '/books': {
+      title: 'NEET Books & Study Material Catalog',
+      description: 'Browse NCERT-aligned NEET UG modules, physical hardcopy books, question banks, and digital PDF notes.',
+      breadcrumb: 'Books'
+    },
+    '/neet-pass': {
+      title: 'NEET Digital Study Pass & PDF Downloads',
+      description: 'Unlock downloadable NEET PDF study material and high-yield NCERT revision notes prepared for medical aspirants.',
+      breadcrumb: 'Digital Pass'
+    },
+    '/course': {
+      title: 'NEET Class 11 & 12 Foundation Course',
+      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation resources.',
+      breadcrumb: 'Full Course'
+    }
+  };
+  const matched = map[clean] || map['/'];
+  return {
+    title: matched.title,
+    description: matched.description,
+    canonical: `${CANONICAL_ORIGIN}${map[clean] ? clean : '/'}`,
+    robots: 'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+    ogImage: defaults.defaultOgImage,
+    breadcrumb: matched.breadcrumb
+  };
+}
+
+function sanitizeUploadSegment(input: string, fallback: string): string {
+  const cleaned = String(input || '')
+    .replace(/\.\./g, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || fallback;
+}
+
+async function getFreeTrialStateFromD1(db: D1Database) {
+  // D1 is strictly authoritative — never silently resurrect stale RTDB config when D1 has saved state
+  const stored = await getStoreConfigJson(db, 'free_trial_config');
+  const config: any = { ...DEFAULT_FREE_TRIAL_WORKER_CONFIG, ...(stored && typeof stored === 'object' ? stored : {}) };
   let warning: string | null = config.warning || null;
   let selectedTest: any = null;
   let available = false;
+  let status: 'ACTIVE' | 'DISABLED' | 'TEST_UNAVAILABLE' = 'DISABLED';
 
   if (config.selectedTestId) {
     const tests = await getAllTestsFromD1(db);
     selectedTest = tests.find((t: any) => t.id === config.selectedTestId) || null;
     if (!selectedTest) {
-      warning = `Selected free trial test ("${config.selectedTestId}") was deleted or not found. Popup automatically disabled.`;
-      if (config.enabled) {
+      warning = `Selected free trial test ("${config.selectedTestId}") was deleted or not found in production D1. Popup automatically disabled.`;
+      status = 'TEST_UNAVAILABLE';
+      if (config.enabled || !config.autoDisabled || config.warning !== warning) {
         config.enabled = false;
         config.autoDisabled = true;
         config.warning = warning;
@@ -1165,7 +1368,8 @@ async function getFreeTrialStateFromD1(db: D1Database) {
       }
     } else if (selectedTest.status === 'draft' || selectedTest.visibility === 'draft' || selectedTest.visibility === 'unlisted') {
       warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
-      if (config.enabled) {
+      status = 'TEST_UNAVAILABLE';
+      if (config.enabled || !config.autoDisabled || config.warning !== warning) {
         config.enabled = false;
         config.autoDisabled = true;
         config.warning = warning;
@@ -1177,26 +1381,36 @@ async function getFreeTrialStateFromD1(db: D1Database) {
       const qCount = qs.length || Number(selectedTest.totalQuestions || 0);
       if (qs.length === 0) {
         warning = `Selected free trial test ("${selectedTest.title}") currently has 0 saved questions. Upload or attach questions before enabling.`;
+        status = 'TEST_UNAVAILABLE';
       } else {
         selectedTest = { ...selectedTest, totalQuestions: qCount, questionsCount: qs.length };
         warning = null;
         if (config.enabled) {
           available = true;
-          if (config.autoDisabled) {
+          status = 'ACTIVE';
+          if (config.autoDisabled || config.warning) {
             config.autoDisabled = false;
             config.warning = null;
+            await setStoreConfigJson(db, 'free_trial_config', config).catch(() => {});
           }
+        } else {
+          status = 'DISABLED';
         }
       }
     }
   } else if (config.enabled) {
     warning = 'No test is selected for the Free Trial Popup. Popup automatically disabled.';
+    status = 'TEST_UNAVAILABLE';
     config.enabled = false;
     config.autoDisabled = true;
     config.warning = warning;
+    await setStoreConfigJson(db, 'free_trial_config', config).catch(() => {});
+  } else {
+    warning = null;
+    status = 'DISABLED';
   }
 
-  return { config: { ...config, warning }, test: selectedTest, available, warning };
+  return { config: { ...config, warning, status }, test: selectedTest, available, status, warning };
 }
 
 async function getQuestionsForTestFromD1(db: D1Database, testId: string): Promise<any[]> {
@@ -1304,9 +1518,72 @@ export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
+    const hostname = url.hostname.toLowerCase();
+
+    // Canonical domain 301 redirect: www.neetmbbsdoctors.site -> https://neetmbbsdoctors.site
+    if (hostname === 'www.neetmbbsdoctors.site') {
+      const target = new URL(`https://neetmbbsdoctors.site${pathname}${url.search}`);
+      return Response.redirect(target.toString(), 301);
+    }
+
+    // Enforce HTTPS on custom production domain
+    if (hostname === 'neetmbbsdoctors.site' && url.protocol === 'http:') {
+      const target = new URL(`https://neetmbbsdoctors.site${pathname}${url.search}`);
+      return Response.redirect(target.toString(), 301);
+    }
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    // Dynamic SEO: robots.txt
+    if (pathname === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(buildRobotsTxt(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=300'
+        }
+      });
+    }
+
+    // Dynamic SEO: sitemap.xml generated live from published D1 records
+    if (pathname === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
+      try {
+        if (env.DB) await ensureD1Tables(env.DB);
+        const xml = env.DB
+          ? await buildDynamicSitemapXml(env.DB)
+          : `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${CANONICAL_ORIGIN}/</loc></url></urlset>`;
+        return new Response(xml, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/xml; charset=utf-8',
+            'Cache-Control': 'public, max-age=300'
+          }
+        });
+      } catch (e: any) {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${CANONICAL_ORIGIN}/</loc></url></urlset>`,
+          {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/xml; charset=utf-8',
+              'Cache-Control': 'public, max-age=60'
+            }
+          }
+        );
+      }
+    }
+
+    // Fast-path static assets so run_worker_first adds minimal latency on JS/CSS/images
+    const isStaticAssetPath =
+      pathname.startsWith('/assets/') ||
+      pathname === '/config.js' ||
+      pathname === '/favicon.svg' ||
+      pathname === '/logo.svg' ||
+      /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|pdf|json)$/i.test(pathname);
+    if (!pathname.startsWith('/api/') && !pathname.startsWith('/storage/') && isStaticAssetPath && env.ASSETS) {
+      return env.ASSETS.fetch(request);
     }
 
     // Health Check
@@ -2112,6 +2389,8 @@ export default {
           return jsonResponse({ success: true, purchases });
         }
         if (request.method === 'POST') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required (student unlocks use verified /api/payment/verify)' }, 403);
           const p: any = await request.json();
           const id = p.id || `purch-${Date.now()}`;
           const now = new Date().toISOString();
@@ -2249,6 +2528,8 @@ export default {
       // LEGACY D1 SYNC + STATUS
       // -------------------------------------------------------------
       if (pathname === '/api/d1/sync' && request.method === 'POST') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required for D1 sync' }, 403);
         const body: any = await request.json();
         const now = new Date().toISOString();
         let syncedItems = 0;
@@ -2860,6 +3141,186 @@ export default {
       }
 
       // -------------------------------------------------------------
+      // NATIVE CLOUDFLARE R2 UPLOAD & SAFE DELETE
+      // -------------------------------------------------------------
+      if ((pathname === '/api/upload' || pathname === '/api/r2/upload' || pathname === '/api/r2/upload-base64') && request.method === 'POST') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required for file uploads' }, 403);
+        if (!env.R2_BUCKET) {
+          return jsonResponse({ success: false, error: 'Cloudflare R2_BUCKET binding ("ncertify") is not configured on this Worker.' }, 503);
+        }
+
+        const allowedMimes = new Set([
+          'image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif',
+          'application/pdf'
+        ]);
+        const ct = (request.headers.get('content-type') || '').toLowerCase();
+        let fileBytes: Uint8Array | null = null;
+        let filename = `upload-${Date.now()}`;
+        let contentType = 'image/jpeg';
+        let folder = 'uploads';
+
+        if (ct.includes('multipart/form-data')) {
+          const form = await request.formData();
+          const f = form.get('file') as any;
+          folder = sanitizeUploadSegment(String(form.get('folder') || 'uploads'), 'uploads');
+          if (!f || typeof f.arrayBuffer !== 'function') {
+            return jsonResponse({ success: false, error: 'Missing file in upload request.' }, 400);
+          }
+          filename = sanitizeUploadSegment(f.name || filename, filename);
+          contentType = String(f.type || 'application/octet-stream').toLowerCase();
+          fileBytes = new Uint8Array(await f.arrayBuffer());
+        } else {
+          const body: any = await request.json().catch(() => null);
+          if (!body) return jsonResponse({ success: false, error: 'Invalid upload request body.' }, 400);
+          folder = sanitizeUploadSegment(String(body.folder || 'uploads'), 'uploads');
+          filename = sanitizeUploadSegment(String(body.filename || filename), filename);
+          contentType = String(body.contentType || 'image/jpeg').toLowerCase();
+          const rawB64 = String(body.base64Data || body.image || body.file || '');
+          const cleanB64 = rawB64.replace(/^data:[^;]+;base64,/, '');
+          if (!cleanB64) return jsonResponse({ success: false, error: 'File data or base64Data is required.' }, 400);
+          const bin = atob(cleanB64);
+          fileBytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) fileBytes[i] = bin.charCodeAt(i);
+        }
+
+        if (!fileBytes || fileBytes.length === 0) {
+          return jsonResponse({ success: false, error: 'Uploaded file is empty.' }, 400);
+        }
+        if (!allowedMimes.has(contentType)) {
+          return jsonResponse({ success: false, error: `Unsupported file type "${contentType}". Allowed: JPG, PNG, WebP, GIF, PDF.` }, 400);
+        }
+        const maxBytes = contentType === 'application/pdf' ? 40 * 1024 * 1024 : 8 * 1024 * 1024;
+        if (fileBytes.length > maxBytes) {
+          return jsonResponse({ success: false, error: `File too large (${(fileBytes.length / 1024 / 1024).toFixed(1)} MB). Max allowed is ${contentType === 'application/pdf' ? '40 MB' : '8 MB'}.` }, 400);
+        }
+
+        const safeKey = `${folder}/${Date.now()}-${filename}`;
+        await env.R2_BUCKET.put(safeKey, fileBytes, {
+          httpMetadata: {
+            contentType,
+            cacheControl: 'public, max-age=31536000, immutable'
+          }
+        });
+
+        const proxyUrl = `/api/r2/file/${safeKey}`;
+        return jsonResponse({
+          success: true,
+          key: safeKey,
+          url: proxyUrl,
+          publicUrl: proxyUrl,
+          size: fileBytes.length,
+          contentType,
+          storage: 'cloudflare_r2',
+          message: 'Uploaded to Cloudflare R2 successfully'
+        });
+      }
+
+      if (pathname === '/api/r2/delete' && request.method === 'POST') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+        const body: any = await request.json().catch(() => ({}));
+        const key = extractR2KeyFromUrl(body?.url || body?.key || '');
+        if (!key) return jsonResponse({ success: false, error: 'Valid R2 file URL or key required' }, 400);
+
+        const allProds = await getAllProductsFromD1(db, false);
+        const ftCfg = await getStoreConfigJson(db, 'free_trial_config').catch(() => null);
+        const ftKey = ftCfg?.bannerImageUrl ? extractR2KeyFromUrl(ftCfg.bannerImageUrl) : null;
+        if (ftKey && ftKey === key) {
+          return jsonResponse({ success: true, deleted: false, skippedShared: true, deletedR2Keys: [], skippedSharedR2Keys: [key] });
+        }
+        const cleanup = await deleteUnreferencedR2Keys(env, db, [key], allProds);
+        return jsonResponse({
+          success: !cleanup.r2CleanupError,
+          deleted: cleanup.deletedR2Keys.length > 0,
+          skippedShared: cleanup.skippedSharedR2Keys.length > 0,
+          ...cleanup
+        });
+      }
+
+      // -------------------------------------------------------------
+      // SEO & GOOGLE SEARCH CONSOLE CONFIG
+      // -------------------------------------------------------------
+      if (pathname === '/api/seo-config') {
+        if (request.method === 'GET') {
+          const stored = await getStoreConfigJson(db, 'seo_config');
+          return jsonResponse({
+            success: true,
+            config: { ...DEFAULT_SEO_WORKER_CONFIG, ...(stored && typeof stored === 'object' ? stored : {}) }
+          });
+        }
+        if (request.method === 'POST') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const body: any = await request.json().catch(() => null);
+          if (!body || typeof body !== 'object') return jsonResponse({ success: false, error: 'Invalid SEO config payload' }, 400);
+          const saved = {
+            gscVerificationCode: extractSafeGscToken(body.gscVerificationCode || ''),
+            defaultTitle: String(body.defaultTitle || DEFAULT_SEO_WORKER_CONFIG.defaultTitle).trim().slice(0, 100),
+            defaultDescription: String(body.defaultDescription || DEFAULT_SEO_WORKER_CONFIG.defaultDescription).trim().slice(0, 220),
+            defaultOgImage: String(body.defaultOgImage || DEFAULT_SEO_WORKER_CONFIG.defaultOgImage).trim().slice(0, 400),
+            updatedAt: new Date().toISOString(),
+            updatedBy: auth.email || 'admin'
+          };
+          await setStoreConfigJson(db, 'seo_config', saved);
+          await putRtdbJson('config/seo_config', saved).catch(() => {});
+          return jsonResponse({ success: true, config: saved });
+        }
+      }
+
+      // -------------------------------------------------------------
+      // REAL D1 & R2 READ/WRITE/DELETE HEALTH PROBE (Admin Only)
+      // -------------------------------------------------------------
+      if (pathname === '/api/db/health-probe' && request.method === 'POST') {
+        const auth = isAdminAuthorized(request);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+
+        const started = Date.now();
+        let d1Ok = false;
+        let d1Error: string | null = null;
+        let d1LatencyMs = 0;
+        const probeKey = `__health_probe_${Date.now()}`;
+        try {
+          const t0 = Date.now();
+          await setStoreConfigJson(db, probeKey, { ok: true, at: new Date().toISOString() });
+          const readBack = await getStoreConfigJson(db, probeKey);
+          await db.prepare(`DELETE FROM store_config WHERE key = ?1`).bind(probeKey).run();
+          d1Ok = Boolean(readBack?.ok);
+          d1LatencyMs = Date.now() - t0;
+        } catch (err: any) {
+          d1Error = err?.message || String(err);
+        }
+
+        let r2Ok = false;
+        let r2Error: string | null = null;
+        let r2LatencyMs = 0;
+        if (!env.R2_BUCKET) {
+          r2Error = 'R2_BUCKET binding is missing';
+        } else {
+          const r2Key = `_health_checks/${probeKey}.txt`;
+          try {
+            const t1 = Date.now();
+            await env.R2_BUCKET.put(r2Key, 'ok', { httpMetadata: { contentType: 'text/plain' } });
+            const obj = await env.R2_BUCKET.get(r2Key);
+            const txt = obj ? await obj.text() : '';
+            await env.R2_BUCKET.delete(r2Key);
+            r2Ok = txt === 'ok';
+            r2LatencyMs = Date.now() - t1;
+          } catch (err: any) {
+            r2Error = err?.message || String(err);
+          }
+        }
+
+        return jsonResponse({
+          success: d1Ok && r2Ok,
+          d1: { ok: d1Ok, latencyMs: d1LatencyMs, error: d1Error },
+          r2: { ok: r2Ok, latencyMs: r2LatencyMs, error: r2Error },
+          totalMs: Date.now() - started,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // -------------------------------------------------------------
       // FREE TRIAL TEST PROMOTIONAL POPUP + BACKEND AUTHORIZATION
       // -------------------------------------------------------------
       if (pathname === '/api/free-trial') {
@@ -2867,12 +3328,39 @@ export default {
           const state = await getFreeTrialStateFromD1(db);
           return jsonResponse({ success: true, ...state });
         }
+        if (request.method === 'DELETE') {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
+          const cleared = {
+            ...DEFAULT_FREE_TRIAL_WORKER_CONFIG,
+            enabled: false,
+            selectedTestId: null,
+            bannerImageUrl: '',
+            bannerObjectPosition: '50% 50%',
+            autoDisabled: false,
+            warning: null,
+            status: 'DISABLED',
+            updatedAt: new Date().toISOString(),
+            updatedBy: auth.email || 'admin'
+          };
+          await setStoreConfigJson(db, 'free_trial_config', cleared);
+          await putRtdbJson('config/free_trial_config', cleared).catch(() => {});
+          return jsonResponse({ success: true, config: cleared, test: null, available: false, status: 'DISABLED', warning: null });
+        }
         if (request.method === 'POST') {
           const auth = isAdminAuthorized(request);
           if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized: admin access required' }, 403);
           const body: any = await request.json().catch(() => null);
           if (!body || typeof body !== 'object') {
             return jsonResponse({ success: false, error: 'Invalid free trial configuration' }, 400);
+          }
+
+          const rawBanner = String(body.bannerImageUrl || '').trim();
+          if (rawBanner.startsWith('blob:') || rawBanner.startsWith('data:')) {
+            return jsonResponse({
+              success: false,
+              error: 'Temporary browser blob or base64 image URLs cannot be saved. Upload the image to Cloudflare R2 first.'
+            }, 400);
           }
 
           const selectedTestId = body.selectedTestId ? String(body.selectedTestId).trim() : null;
@@ -2890,17 +3378,17 @@ export default {
             if (!t) {
               enabled = false;
               autoDisabled = true;
-              warning = `Selected test "${selectedTestId}" does not exist in production D1. Popup kept disabled.`;
+              warning = `Selected test ("${selectedTestId}") does not exist in production D1. Popup kept disabled.`;
             } else if (t.status === 'draft' || t.visibility === 'draft' || t.visibility === 'unlisted') {
               enabled = false;
               autoDisabled = true;
-              warning = `Selected test "${t.title}" is unpublished/unlisted. Publish it first before enabling the Free Trial popup.`;
+              warning = `Selected test ("${t.title}") is unpublished/unlisted. Publish it first before enabling the Free Trial popup.`;
             } else {
               const qs = await getQuestionsForTestFromD1(db, t.id);
               if (qs.length === 0) {
                 enabled = false;
                 autoDisabled = true;
-                warning = `Selected test "${t.title}" has 0 questions. Add questions before enabling the Free Trial popup.`;
+                warning = `Selected test ("${t.title}") has 0 questions. Add questions before enabling the Free Trial popup.`;
               }
             }
           }
@@ -2916,7 +3404,8 @@ export default {
             promoDescription: String(body.promoDescription || DEFAULT_FREE_TRIAL_WORKER_CONFIG.promoDescription).slice(0, 400),
             badgeLabel: String(body.badgeLabel || DEFAULT_FREE_TRIAL_WORKER_CONFIG.badgeLabel).slice(0, 40),
             ctaText: String(body.ctaText || DEFAULT_FREE_TRIAL_WORKER_CONFIG.ctaText).slice(0, 50),
-            bannerImageUrl: String(body.bannerImageUrl || DEFAULT_FREE_TRIAL_WORKER_CONFIG.bannerImageUrl).slice(0, 500),
+            bannerImageUrl: rawBanner.slice(0, 500),
+            bannerObjectPosition: String(body.bannerObjectPosition || '50% 50%').replace(/[^0-9%.\s]/g, '').trim() || '50% 50%',
             durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
             frequency: allowedFreq.has(body.frequency) ? body.frequency : 'once_per_session',
             attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : 'unlimited',
@@ -2926,7 +3415,7 @@ export default {
             updatedBy: auth.email || 'admin'
           };
           await setStoreConfigJson(db, 'free_trial_config', savedConfig);
-          await putRtdbJson('config/free_trial_config', savedConfig);
+          await putRtdbJson('config/free_trial_config', savedConfig).catch(() => {});
           const refreshed = await getFreeTrialStateFromD1(db);
           return jsonResponse({ success: true, ...refreshed });
         }
@@ -3292,9 +3781,112 @@ export default {
       }
     }
 
-    // Fallback: Serve static assets via Cloudflare Assets Binding
+    // Fallback: Serve SPA index.html with route-level SSR SEO & optional GSC verification meta tag
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetReq = new Request(new URL('/index.html', url.origin), { method: 'GET' });
+      const res = await env.ASSETS.fetch(assetReq);
+      const ct = res.headers.get('content-type') || '';
+      if (!ct.includes('text/html')) {
+        return env.ASSETS.fetch(request);
+      }
+
+      let seoDefaults = { ...DEFAULT_SEO_WORKER_CONFIG };
+      try {
+        if (env.DB) {
+          await ensureD1Tables(env.DB);
+          const storedSeo = await getStoreConfigJson(env.DB, 'seo_config');
+          if (storedSeo && typeof storedSeo === 'object') {
+            seoDefaults = { ...seoDefaults, ...storedSeo };
+          }
+        }
+      } catch {}
+
+      const seo = getSsrRouteSeo(pathname, seoDefaults);
+      let html = await res.text();
+      html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(seo.title)}</title>`);
+      html = html.replace(
+        /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="description" content="${escapeHtmlAttr(seo.description)}" />`
+      );
+      html = html.replace(
+        /<meta\s+name="robots"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="robots" content="${escapeHtmlAttr(seo.robots)}" />`
+      );
+      html = html.replace(
+        /<link\s+rel="canonical"\s+href="[^"]*"\s*\/?>/i,
+        `<link rel="canonical" href="${escapeHtmlAttr(seo.canonical)}" />`
+      );
+      html = html.replace(
+        /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:title" content="${escapeHtmlAttr(seo.title)}" />`
+      );
+      html = html.replace(
+        /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:description" content="${escapeHtmlAttr(seo.description)}" />`
+      );
+      html = html.replace(
+        /<meta\s+property="og:url"\s+content="[^"]*"\s*\/?>/i,
+        `<meta property="og:url" content="${escapeHtmlAttr(seo.canonical)}" />`
+      );
+      html = html.replace(
+        /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="twitter:title" content="${escapeHtmlAttr(seo.title)}" />`
+      );
+      html = html.replace(
+        /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
+        `<meta name="twitter:description" content="${escapeHtmlAttr(seo.description)}" />`
+      );
+
+      const safeGsc = extractSafeGscToken(seoDefaults.gscVerificationCode || '');
+      if (safeGsc && !html.includes('name="google-site-verification"')) {
+        html = html.replace(
+          '</head>',
+          `    <meta name="google-site-verification" content="${escapeHtmlAttr(safeGsc)}" />\n  </head>`
+        );
+      }
+
+      if (seo.breadcrumb && !seo.robots.startsWith('noindex')) {
+        const ld = {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'WebSite',
+              '@id': `${CANONICAL_ORIGIN}/#website`,
+              url: `${CANONICAL_ORIGIN}/`,
+              name: 'NEET MBBS Doctors'
+            },
+            {
+              '@type': 'EducationalOrganization',
+              '@id': `${CANONICAL_ORIGIN}/#organization`,
+              name: 'NEET MBBS Doctors',
+              url: `${CANONICAL_ORIGIN}/`,
+              logo: `${CANONICAL_ORIGIN}/logo.svg`
+            },
+            {
+              '@type': 'BreadcrumbList',
+              itemListElement: [
+                { '@type': 'ListItem', position: 1, name: 'Home', item: `${CANONICAL_ORIGIN}/` },
+                { '@type': 'ListItem', position: 2, name: seo.breadcrumb, item: seo.canonical }
+              ]
+            }
+          ]
+        };
+        html = html.replace(
+          /<script\s+type="application\/ld\+json"\s+id="dynamic-seo-jsonld">[\s\S]*?<\/script>/i,
+          `<script type="application/ld+json" id="dynamic-seo-jsonld">${JSON.stringify(ld).replace(/</g, '\\u003c')}</script>`
+        );
+      }
+
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'SAMEORIGIN',
+          'Referrer-Policy': 'strict-origin-when-cross-origin'
+        }
+      });
     }
 
     return new Response('Static assets binding not found', { status: 500 });

@@ -16,5 +16,5 @@ window.__NEETMBBS_RUNTIME_CONFIG__ = window.__NEETMBBS_RUNTIME_CONFIG__ || {
   GOOGLE_SITE_VERIFICATION: "",
 
   // Firebase Realtime Database and Auth config (already has built-in defaults)
-  FIREBASE_DATABASE_URL: "https://neet-mbbs-doctors-store-default-rtdb.firebaseio.com"
+  FIREBASE_DATABASE_URL: "https://ncertify-neet-master-tests-default-rtdb.firebaseio.com"
 };

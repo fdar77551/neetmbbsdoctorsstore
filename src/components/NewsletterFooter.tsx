@@ -77,6 +77,21 @@ export const NewsletterFooter: React.FC<NewsletterFooterProps> = ({ storeConfig 
           </a>
         </div>
       </div>
+
+      {/* Crawlable Internal Navigation Links for Search Engines & Quick Access */}
+      <nav aria-label="Site directory" className="mt-2.5 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[11px] font-semibold text-slate-500">
+        <a href="/" className="hover:text-blue-600 transition">Home</a>
+        <span aria-hidden="true">·</span>
+        <a href="/mock-tests" className="hover:text-blue-600 transition">Mock Tests</a>
+        <span aria-hidden="true">·</span>
+        <a href="/books" className="hover:text-blue-600 transition">Books</a>
+        <span aria-hidden="true">·</span>
+        <a href="/pdfs" className="hover:text-blue-600 transition">PDF Notes</a>
+        <span aria-hidden="true">·</span>
+        <a href="/course" className="hover:text-blue-600 transition">Full Course</a>
+        <span aria-hidden="true">·</span>
+        <a href="/sitemap.xml" className="hover:text-blue-600 transition">Sitemap</a>
+      </nav>
     </div>
   );
 };
