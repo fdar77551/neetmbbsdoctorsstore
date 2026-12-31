@@ -268,6 +268,46 @@ export const AdminDbStatusPanel: React.FC = () => {
               icon={<Users className="w-4 h-4 text-slate-700" />}
               accent="bg-slate-100"
             />
+            <StatTile
+              label="Payment Records"
+              value={modules.paymentEvents?.total ?? modules.mockPurchases?.total ?? 0}
+              sublabel={`${modules.mockPurchases?.total ?? 0} mock unlocks`}
+              icon={<Activity className="w-4 h-4 text-teal-600" />}
+              accent="bg-teal-50"
+            />
+          </div>
+
+          {/* Separate PASS / FAIL Health Summary */}
+          <div className="bg-white rounded-2xl border border-slate-200/90 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-black text-slate-900">Module Health Checks</span>
+              <span className="text-[10px] text-slate-500">Isolated probe removes temporary records automatically</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-[11px]">
+              {[
+                { name: 'D1 Database', ok: Boolean(audit.databaseName && products.total !== -1) },
+                { name: 'R2 Storage', ok: Boolean(audit.hasR2Bucket) },
+                { name: 'Products', ok: typeof products.total === 'number' && products.total >= 0 },
+                { name: 'Mock Tests', ok: typeof mockTests.total === 'number' && mockTests.total >= 0 },
+                { name: 'Orders', ok: typeof orders.total === 'number' && orders.total >= 0 },
+                { name: 'Users', ok: typeof usersCount === 'number' && usersCount >= 0 },
+                { name: 'Payments', ok: typeof (modules.paymentEvents?.total ?? 0) === 'number' && (modules.paymentEvents?.total ?? 0) >= 0 }
+              ].map((item) => (
+                <div
+                  key={item.name}
+                  className={`flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl border font-bold ${
+                    item.ok
+                      ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-800'
+                  }`}
+                >
+                  <span className="truncate">{item.name}</span>
+                  <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${item.ok ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'}`}>
+                    {item.ok ? 'PASS' : 'FAIL'}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* Free Trial status */}

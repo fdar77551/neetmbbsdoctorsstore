@@ -8,14 +8,13 @@ interface NewsletterFooterProps {
 
 const DIRECTORY_LINKS = [
   { label: 'Home', href: '/' },
-  { label: 'NEET CBT Tests', href: '/mock-tests' },
+  { label: 'CBT Mock Tests', href: '/mock-tests' },
+  { label: 'PDF Study Materials', href: '/pdf-materials' },
+  { label: 'Physical Products', href: '/products' },
+  { label: 'Courses', href: '/courses' },
+  { label: 'Login', href: '/login' },
   { label: 'Chapter-wise Tests', href: '/mock-tests?category=chapter_wise' },
-  { label: 'Full Syllabus Tests', href: '/mock-tests?category=full_syllabus' },
-  { label: 'PDF Materials', href: '/pdfs' },
-  { label: 'Short Notes', href: '/notes' },
-  { label: 'Physical Products', href: '/books' },
-  { label: 'Categories', href: '/categories' },
-  { label: 'Student Login', href: '/login' }
+  { label: 'Full Syllabus Tests', href: '/mock-tests?category=full_syllabus' }
 ];
 
 export const NewsletterFooter: React.FC<NewsletterFooterProps> = ({ onNavigateLink }) => {

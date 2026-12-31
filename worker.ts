@@ -40,6 +40,11 @@ export interface Env {
   MISTRAL_API_KEY?: string;
   RAZORPAY_KEY_ID?: string;
   RAZORPAY_KEY_SECRET?: string;
+  RAZORPAY_WEBHOOK_SECRET?: string;
+  PIPEDREAM_WEBHOOK_URL?: string;
+  BREVO_API_KEY?: string;
+  BREVO_SENDER_EMAIL?: string;
+  BREVO_SENDER_NAME?: string;
   ALLOW_SANDBOX_PAYMENTS?: string;
   VITE_GEMINI_API_KEY?: string;
   PARSER_BACKEND_URL?: string;
@@ -967,7 +972,8 @@ async function ensureD1Tables(db: D1Database) {
       `CREATE TABLE IF NOT EXISTS banners (id TEXT PRIMARY KEY, data TEXT, updated_at TEXT)`,
       `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT, data TEXT, updated_at TEXT)`,
       `CREATE TABLE IF NOT EXISTS support_messages (id TEXT PRIMARY KEY, status TEXT, data TEXT, created_at TEXT, updated_at TEXT)`,
-      `CREATE TABLE IF NOT EXISTS free_trial_attempts (id TEXT PRIMARY KEY, test_id TEXT, user_id TEXT, user_email TEXT, status TEXT, score INTEGER, data TEXT, started_at TEXT, submitted_at TEXT)`
+      `CREATE TABLE IF NOT EXISTS free_trial_attempts (id TEXT PRIMARY KEY, test_id TEXT, user_id TEXT, user_email TEXT, status TEXT, score INTEGER, data TEXT, started_at TEXT, submitted_at TEXT)`,
+      `CREATE TABLE IF NOT EXISTS payment_events (id TEXT PRIMARY KEY, razorpay_order_id TEXT, razorpay_payment_id TEXT, event_type TEXT, status TEXT, amount_paise INTEGER DEFAULT 0, currency TEXT DEFAULT 'INR', user_email TEXT, error_code TEXT, error_description TEXT, payload_json TEXT, created_at TEXT)`
     ];
     for (const sql of ddls) {
       await db.prepare(sql).run().catch(() => {});
@@ -1402,8 +1408,8 @@ interface SeoWorkerConfig {
 const DEFAULT_SEO_WORKER_CONFIG: SeoWorkerConfig = {
   gscVerificationCode: '',
   defaultTitle: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
-  defaultDescription: 'NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.',
-  defaultOgImage: `${CANONICAL_ORIGIN}/logo.svg`,
+  defaultDescription: 'NEET MBBS Doctors provides NEET aspirants with online CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice questions, NEET short notes, PDF study materials, books and online preparation resources.',
+  defaultOgImage: `${CANONICAL_ORIGIN}/favicon-512x512.png`,
   pages: {}
 };
 
@@ -1475,26 +1481,36 @@ function isInternalTempTest(t: any): boolean {
 
 function buildRobotsTxt(): string {
   return `# Robots.txt for NEET MBBS Doctors (${CANONICAL_ORIGIN})
-# Allow public pages and rendering assets; block private, admin, account, and internal API routes.
+# Allow public pages, favicons, brand assets, and rendering resources; block private/admin/API routes.
 
 User-agent: *
 Allow: /
 Allow: /mock-tests
+Allow: /pdf-materials
 Allow: /pdfs
 Allow: /softcopy-pdf
 Allow: /notes
+Allow: /products
 Allow: /books
+Allow: /courses
+Allow: /course
 Allow: /categories
 Allow: /neet-pass
-Allow: /course
+Allow: /login
 Allow: /assets/
+Allow: /favicon.ico
 Allow: /favicon.svg
+Allow: /favicon-32x32.png
+Allow: /favicon-48x48.png
+Allow: /favicon-192x192.png
+Allow: /favicon-512x512.png
+Allow: /apple-touch-icon.png
+Allow: /site.webmanifest
 Allow: /logo.svg
 Allow: /api/r2/file/
 
 Disallow: /admin
 Disallow: /admin/
-Disallow: /login
 Disallow: /signup
 Disallow: /account
 Disallow: /profile
@@ -1506,6 +1522,8 @@ Disallow: /checkout
 Disallow: /mock-tests/cbt
 Disallow: /mock-tests/result
 Disallow: /api/db/
+Disallow: /api/admin/
+Disallow: /api/payment/
 Disallow: /api/free-trial/authorize
 Disallow: /api/free-trial/attempts
 Disallow: /api/parser2/
@@ -1541,14 +1559,14 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
   // Core canonical public routes (respecting Admin indexing controls)
   addEntry('/', today, 'daily', '1.0');
   if (isPageIndexable('mock-tests')) addEntry('/mock-tests', today, 'daily', '0.95');
-  if (isPageIndexable('chapter-wise-tests')) addEntry('/mock-tests?category=chapter_wise', today, 'daily', '0.9');
-  if (isPageIndexable('full-subject-tests')) addEntry('/mock-tests?category=full_subject', today, 'weekly', '0.85');
-  if (isPageIndexable('full-syllabus-tests')) addEntry('/mock-tests?category=full_syllabus', today, 'daily', '0.9');
-  if (isPageIndexable('pdf-materials')) addEntry('/pdfs', today, 'daily', '0.9');
-  if (isPageIndexable('books')) addEntry('/books', today, 'daily', '0.9');
-  if (isPageIndexable('categories')) addEntry('/categories', today, 'weekly', '0.85');
+  if (isPageIndexable('pdf-materials')) addEntry('/pdf-materials', today, 'daily', '0.92');
+  if (isPageIndexable('books')) addEntry('/products', today, 'daily', '0.92');
+  if (isPageIndexable('neet-full-course')) addEntry('/courses', today, 'weekly', '0.9');
+  if (isPageIndexable('chapter-wise-tests')) addEntry('/mock-tests?category=chapter_wise', today, 'daily', '0.88');
+  if (isPageIndexable('full-subject-tests')) addEntry('/mock-tests?category=full_subject', today, 'weekly', '0.84');
+  if (isPageIndexable('full-syllabus-tests')) addEntry('/mock-tests?category=full_syllabus', today, 'daily', '0.88');
+  if (isPageIndexable('categories')) addEntry('/categories', today, 'weekly', '0.82');
   if (isPageIndexable('neet-pass')) addEntry('/neet-pass', today, 'weekly', '0.8');
-  if (isPageIndexable('neet-full-course')) addEntry('/course', today, 'weekly', '0.85');
 
   try {
     const [products, tests, categories] = await Promise.all([
@@ -1774,33 +1792,47 @@ async function getSsrRouteSeo(
       canonicalPath: '/mock-tests',
       breadcrumb: 'Mock Tests'
     },
+    '/pdf-materials': {
+      key: 'pdf-materials',
+      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
+      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
+      canonicalPath: '/pdf-materials',
+      breadcrumb: 'PDF Study Materials'
+    },
     '/pdfs': {
       key: 'pdf-materials',
       title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
       description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdfs',
-      breadcrumb: 'PDF Materials'
+      canonicalPath: '/pdf-materials',
+      breadcrumb: 'PDF Study Materials'
     },
     '/softcopy-pdf': {
       key: 'pdf-materials',
       title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
       description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdfs',
-      breadcrumb: 'PDF Materials'
+      canonicalPath: '/pdf-materials',
+      breadcrumb: 'PDF Study Materials'
     },
     '/notes': {
       key: 'pdf-materials',
       title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
       description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdfs',
+      canonicalPath: '/pdf-materials',
       breadcrumb: 'Short Notes'
+    },
+    '/products': {
+      key: 'books',
+      title: 'NEET Books & Physical Products – NEET MBBS Doctors',
+      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
+      canonicalPath: '/products',
+      breadcrumb: 'Physical Products'
     },
     '/books': {
       key: 'books',
-      title: 'NEET Books & Study Products – NEET MBBS Doctors',
+      title: 'NEET Books & Physical Products – NEET MBBS Doctors',
       description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
-      canonicalPath: '/books',
-      breadcrumb: 'Physical Books'
+      canonicalPath: '/products',
+      breadcrumb: 'Physical Products'
     },
     '/categories': {
       key: 'categories',
@@ -1816,12 +1848,19 @@ async function getSsrRouteSeo(
       canonicalPath: '/neet-pass',
       breadcrumb: 'Study Pass'
     },
+    '/courses': {
+      key: 'neet-full-course',
+      title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
+      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+      canonicalPath: '/courses',
+      breadcrumb: 'Courses'
+    },
     '/course': {
       key: 'neet-full-course',
-      title: 'NEET Class 11 & 12 Foundation Course – NEET MBBS Doctors',
-      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation resources designed for medical aspirants.',
-      canonicalPath: '/course',
-      breadcrumb: 'Full Course'
+      title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
+      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+      canonicalPath: '/courses',
+      breadcrumb: 'Courses'
     }
   };
   const matched = map[clean] || map['/'];
@@ -2022,6 +2061,228 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
     .join('');
 }
 
+function timingSafeEqualHex(a: string, b: string): boolean {
+  const s1 = String(a || '').toLowerCase();
+  const s2 = String(b || '').toLowerCase();
+  if (!s1 || s1.length !== s2.length) return false;
+  let diff = 0;
+  for (let i = 0; i < s1.length; i++) {
+    diff |= s1.charCodeAt(i) ^ s2.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getRazorpayMode(keyId?: string): 'test' | 'live' | 'unconfigured' {
+  const k = String(keyId || '').trim();
+  if (!k) return 'unconfigured';
+  if (k.startsWith('rzp_test_')) return 'test';
+  if (k.startsWith('rzp_live_')) return 'live';
+  return 'unconfigured';
+}
+
+function maskRazorpayKeyId(keyId?: string): string {
+  const k = String(keyId || '').trim();
+  if (!k) return '';
+  if (k.length <= 12) return `${k.slice(0, 4)}***`;
+  return `${k.slice(0, 9)}...${k.slice(-4)}`;
+}
+
+function cleanSecretValue(val?: string): string {
+  return String(val || '').trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+}
+
+function maskSecretValue(val?: string): string {
+  const s = String(val || '');
+  if (!s) return '';
+  return s.length <= 4 ? '••••' : `${'•'.repeat(Math.min(16, s.length - 4))}${s.slice(-4)}`;
+}
+
+function isStrictAdminRequest(request: Request, env: Env, body?: any): { ok: boolean; email: string } {
+  const allowed = parseAdminEmails(env.ADMIN_EMAIL);
+  const email = String(request.headers.get('x-user-email') || body?.adminEmail || '')
+    .toLowerCase()
+    .trim();
+  if (!email || !allowed.has(email)) return { ok: false, email };
+  return { ok: true, email };
+}
+
+function isSafePublicHttpsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    const h = u.hostname.toLowerCase();
+    if (!h || h === 'localhost' || h.endsWith('.local') || h.includes(':')) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveWorkerRazorpayConfig(env: Env, db?: D1Database): Promise<{
+  keyId: string;
+  keySecret: string;
+  webhookSecret: string;
+  pipedreamWebhookUrl: string;
+  mode: 'test' | 'live' | 'unconfigured';
+  source: 'admin_panel' | 'env_secret' | 'unconfigured';
+  lastVerifiedAt: string | null;
+}> {
+  let saved: any = null;
+  if (db) {
+    try {
+      saved = await getStoreConfigJson(db, 'razorpay_private_config');
+    } catch {}
+  }
+  const envKeyId = cleanSecretValue(env.RAZORPAY_KEY_ID);
+  const envKeySecret = cleanSecretValue(env.RAZORPAY_KEY_SECRET);
+  const webhookSecret = cleanSecretValue(env.RAZORPAY_WEBHOOK_SECRET);
+  const hasSavedPair = Boolean(saved?.keyId && saved?.keySecret);
+  const keyId = hasSavedPair ? cleanSecretValue(saved.keyId) : envKeyId;
+  const keySecret = hasSavedPair ? cleanSecretValue(saved.keySecret) : envKeySecret;
+  const pipedreamWebhookUrl = cleanSecretValue(saved?.pipedreamWebhookUrl) || cleanSecretValue(env.PIPEDREAM_WEBHOOK_URL);
+  const mode = getRazorpayMode(keyId);
+  const source: 'admin_panel' | 'env_secret' | 'unconfigured' = hasSavedPair
+    ? 'admin_panel'
+    : (envKeyId && envKeySecret)
+      ? 'env_secret'
+      : 'unconfigured';
+  return {
+    keyId,
+    keySecret,
+    webhookSecret,
+    pipedreamWebhookUrl,
+    mode,
+    source,
+    lastVerifiedAt: saved?.lastVerifiedAt || null
+  };
+}
+
+async function logPaymentEvent(
+  db: D1Database | undefined,
+  event: {
+    razorpayOrderId?: string;
+    razorpayPaymentId?: string;
+    eventType: string;
+    status: string;
+    amountPaise?: number;
+    currency?: string;
+    userEmail?: string;
+    errorCode?: string;
+    errorDescription?: string;
+    meta?: Record<string, any>;
+  }
+): Promise<void> {
+  if (!db) return;
+  try {
+    const id = `pe_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    await db
+      .prepare(
+        `INSERT INTO payment_events (id, razorpay_order_id, razorpay_payment_id, event_type, status, amount_paise, currency, user_email, error_code, error_description, payload_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`
+      )
+      .bind(
+        id,
+        String(event.razorpayOrderId || ''),
+        String(event.razorpayPaymentId || ''),
+        String(event.eventType || 'unknown'),
+        String(event.status || 'info'),
+        Number(event.amountPaise || 0),
+        String(event.currency || 'INR'),
+        String(event.userEmail || '').toLowerCase().trim(),
+        String(event.errorCode || '').slice(0, 120),
+        String(event.errorDescription || '').slice(0, 500),
+        JSON.stringify(event.meta || {}),
+        new Date().toISOString()
+      )
+      .run()
+      .catch(() => {});
+  } catch {}
+}
+
+async function upsertVerifiedOrderInD1(db: D1Database, o: any): Promise<{ inserted: boolean; orderId: string }> {
+  const now = new Date().toISOString();
+  const orderId = String(o.id || o.orderId || `NMD-${Date.now()}`);
+  const cols = await getTableCols(db, 'orders');
+
+  // Idempotency: skip inserting a duplicate row for the same razorpay_payment_id
+  if (o.paymentId) {
+    try {
+      const existing: any = cols.has('paymentId')
+        ? await db.prepare(`SELECT id FROM orders WHERE paymentId = ?1 LIMIT 1`).bind(String(o.paymentId)).first()
+        : await db.prepare(`SELECT id, data FROM orders WHERE data LIKE ?1 LIMIT 1`).bind(`%${o.paymentId}%`).first();
+      if (existing?.id) {
+        return { inserted: false, orderId: existing.id };
+      }
+    } catch {}
+  }
+
+  const record = { ...o, id: orderId, paymentStatus: 'paid', orderDate: o.orderDate || now, updatedAt: now };
+  if (cols.has('userEmail') && cols.has('items')) {
+    await db
+      .prepare(
+        `INSERT INTO orders (id, userId, userEmail, userName, items, totalAmount, paymentId, razorpayOrderId, paymentStatus, shippingAddress, status, orderDate, invoiceNumber, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(id) DO UPDATE SET
+           status=?11, paymentStatus=?9, paymentId=?7, razorpayOrderId=?8, notes=?14, items=?5, totalAmount=?6`
+      )
+      .bind(
+        orderId,
+        record.userId || record.userEmail || '',
+        record.userEmail || '',
+        record.userName || 'NEET Aspirant',
+        JSON.stringify(record.items || []),
+        Number(record.totalAmount || 0),
+        record.paymentId || '',
+        record.razorpayOrderId || '',
+        'paid',
+        JSON.stringify(record.shippingAddress || {}),
+        record.status || 'new',
+        record.orderDate,
+        record.invoiceNumber || '',
+        record.notes || 'Verified via Razorpay HMAC SHA-256'
+      )
+      .run();
+    if (cols.has('data')) {
+      await db.prepare(`UPDATE orders SET data = ?1, updated_at = ?2 WHERE id = ?3`).bind(JSON.stringify(record), now, orderId).run().catch(() => {});
+    }
+  } else {
+    await db
+      .prepare(`INSERT OR REPLACE INTO orders (id, data, updated_at) VALUES (?1, ?2, ?3)`)
+      .bind(orderId, JSON.stringify(record), now)
+      .run();
+  }
+  return { inserted: true, orderId };
+}
+
+async function sendBrevoOrderEmail(env: Env, order: any): Promise<boolean> {
+  if (!env.BREVO_API_KEY || !order?.userEmail || !String(order.userEmail).includes('@')) return false;
+  try {
+    const senderEmail = env.BREVO_SENDER_EMAIL || 'noreply@neetmbbsdoctors.site';
+    const senderName = env.BREVO_SENDER_NAME || 'NEET MBBS Doctors';
+    const itemsHtml = (Array.isArray(order.items) ? order.items : [])
+      .map((i: any) => `<li>${String(i.title || 'Item').replace(/</g, '&lt;')} &times; ${Number(i.quantity || 1)} — ₹${Number(i.price || 0)}</li>`)
+      .join('');
+    const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': env.BREVO_API_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        sender: { email: senderEmail, name: senderName },
+        to: [{ email: order.userEmail, name: order.userName || 'NEET Aspirant' }],
+        subject: `Order Confirmed #${String(order.id || '').replace(/^#/, '')} — NEET MBBS Doctors`,
+        htmlContent: `<h2>Thank you for your order!</h2><p>Order ID: <strong>${String(order.id || '')}</strong></p><p>Payment ID: <code>${String(order.paymentId || '')}</code></p><p>Total Paid: <strong>₹${Number(order.totalAmount || 0)}</strong></p><ul>${itemsHtml}</ul><p>Access your orders and digital PDFs anytime at <a href="https://neetmbbsdoctors.site">neetmbbsdoctors.site</a>.</p>`
+      })
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     syncAdminEmailsFromEnv(env);
@@ -2089,14 +2350,18 @@ export default {
       pathname.startsWith('/assets/') ||
       pathname === '/config.js' ||
       pathname === '/favicon.svg' ||
+      pathname === '/favicon.ico' ||
+      pathname === '/apple-touch-icon.png' ||
+      pathname === '/site.webmanifest' ||
       pathname === '/logo.svg' ||
-      /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|pdf|json)$/i.test(pathname);
+      /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|pdf|json|webmanifest)$/i.test(pathname);
     if (!pathname.startsWith('/api/') && !pathname.startsWith('/storage/') && isStaticAssetPath && env.ASSETS) {
       return env.ASSETS.fetch(request);
     }
 
     // Health Check
     if (pathname === '/api/health') {
+      const rzp = await resolveWorkerRazorpayConfig(env, env.DB);
       return jsonResponse({
         status: 'ok',
         platform: 'cloudflare_workers',
@@ -2105,7 +2370,12 @@ export default {
         database_name: 'neetmbbsdoctorsstore',
         database_id: 'daf5a141-af4a-4db6-b10d-ac3bbab28b72',
         r2_bucket: 'ncertify',
-        razorpayConfigured: Boolean(env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET),
+        razorpayConfigured: Boolean(rzp.keyId && rzp.keySecret && rzp.mode !== 'unconfigured'),
+        razorpayMode: rzp.mode,
+        razorpaySource: rzp.source,
+        razorpayWebhookConfigured: Boolean(rzp.webhookSecret),
+        brevoConfigured: Boolean(env.BREVO_API_KEY),
+        pipedreamConfigured: Boolean(rzp.pipedreamWebhookUrl),
         telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
         telegramChatCount: getTelegramChatIds(env).length,
         adminEmailsConfigured: parseAdminEmails(env.ADMIN_EMAIL).size,
@@ -2114,8 +2384,11 @@ export default {
     }
 
     if (pathname === '/api/config') {
+      const rzp = await resolveWorkerRazorpayConfig(env, env.DB);
       return jsonResponse({
-        razorpayKeyId: env.RAZORPAY_KEY_ID || 'rzp_live_TS3u0sJ2yf9X6A',
+        razorpayKeyId: rzp.keyId,
+        razorpayConfigured: Boolean(rzp.keyId && rzp.keySecret && rzp.mode !== 'unconfigured'),
+        razorpayMode: rzp.mode,
         r2PublicDevUrl: R2_FALLBACK_BASE,
         platform: 'cloudflare_workers',
         hasD1: Boolean(env.DB),
@@ -2297,98 +2570,671 @@ export default {
       }
 
       // -------------------------------------------------------------
-      // PAYMENT ROUTES (/api/payment/create-order, /api/payment/verify)
+      // PAYMENT ROUTES (Official Razorpay Orders API + HMAC SHA-256 + Webhook + Diagnostics)
       // -------------------------------------------------------------
       if (pathname === '/api/payment/create-order' && request.method === 'POST') {
         try {
-          const body: any = await request.json();
-          const amount = Number(body?.amount || 0);
-          if (!amount || amount <= 0) return jsonResponse({ success: false, error: 'Invalid order amount' }, 400);
-          const amountInPaise = Math.round(amount * 100);
-          let orderId = `order_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+          const body: any = await request.json().catch(() => ({}));
+          const rawAmount = Number(body?.amount);
+          if (!Number.isFinite(rawAmount) || rawAmount < 1 || rawAmount > 500000) {
+            return jsonResponse({
+              success: false,
+              endpoint: '/api/payment/create-order',
+              errorCode: 'INVALID_AMOUNT',
+              errorDescription: 'Order amount must be between ₹1 and ₹5,00,000.',
+              error: 'Invalid order amount'
+            }, 400);
+          }
 
-          if (env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET) {
-            const auth = btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`);
-            const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
-              method: 'POST',
-              headers: { 'Authorization': `Basic ${auth}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                amount: amountInPaise,
-                currency: 'INR',
-                receipt: body?.receipt || `rcpt_${Date.now()}`,
-                notes: body?.notes || {}
-              })
+          const rzpCfg = await resolveWorkerRazorpayConfig(env, db);
+          const keyId = rzpCfg.keyId;
+          const keySecret = rzpCfg.keySecret;
+          const mode = rzpCfg.mode;
+
+          if (!keyId || !keySecret || mode === 'unconfigured') {
+            await logPaymentEvent(db, {
+              eventType: 'order_create_failed',
+              status: 'failed',
+              amountPaise: Math.round(rawAmount * 100),
+              userEmail: body?.customer?.email,
+              errorCode: 'RAZORPAY_NOT_CONFIGURED',
+              errorDescription: 'RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is not configured in Cloudflare Worker secrets.'
             });
-            if (rzpResp.ok) {
-              const rzpData: any = await rzpResp.json();
-              if (rzpData?.id) orderId = rzpData.id;
+            return jsonResponse({
+              success: false,
+              endpoint: '/api/payment/create-order',
+              httpStatus: 503,
+              errorCode: 'RAZORPAY_NOT_CONFIGURED',
+              errorDescription: 'Payment gateway credentials are not configured on the server yet.',
+              error: 'Online payment is temporarily unavailable. Please configure Razorpay secrets on Cloudflare Worker.'
+            }, 503);
+          }
+
+          const amountInPaise = Math.round(rawAmount * 100);
+          const safeReceipt = String(body?.receipt || `rcpt_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+          const safeNotes: Record<string, string> = {};
+          if (body?.notes && typeof body.notes === 'object') {
+            for (const [k, v] of Object.entries(body.notes).slice(0, 10)) {
+              safeNotes[String(k).slice(0, 32)] = String(v ?? '').slice(0, 200);
             }
+          }
+
+          const auth = btoa(`${keyId}:${keySecret}`);
+          const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Basic ${auth}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              amount: amountInPaise,
+              currency: 'INR',
+              receipt: safeReceipt,
+              notes: safeNotes
+            })
+          });
+
+          const rzpData: any = await rzpResp.json().catch(() => ({}));
+          if (!rzpResp.ok || !rzpData?.id || !String(rzpData.id).startsWith('order_')) {
+            const rawCode = rzpData?.error?.code || `HTTP_${rzpResp.status}`;
+            const rawDesc = rzpData?.error?.description || rzpData?.message || 'Razorpay Orders API rejected order creation.';
+            const isAuthError = rzpResp.status === 401 || /authentication failed/i.test(String(rawDesc));
+            const errCode = isAuthError ? 'RAZORPAY_AUTH_FAILED' : rawCode;
+            const errDesc = isAuthError
+              ? `Razorpay rejected the configured ${mode.toUpperCase()} API credentials (${maskRazorpayKeyId(keyId)}). Verify RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET match.`
+              : rawDesc;
+            await logPaymentEvent(db, {
+              eventType: 'order_create_failed',
+              status: 'failed',
+              amountPaise: amountInPaise,
+              userEmail: body?.customer?.email,
+              errorCode: errCode,
+              errorDescription: errDesc,
+              meta: { httpStatus: rzpResp.status, mode, receipt: safeReceipt }
+            });
+            return jsonResponse({
+              success: false,
+              endpoint: '/api/payment/create-order',
+              httpStatus: rzpResp.status,
+              errorCode: errCode,
+              errorDescription: errDesc,
+              mode,
+              error: `Razorpay order creation failed: ${errDesc}`
+            }, isAuthError ? 401 : 502);
+          }
+
+          await logPaymentEvent(db, {
+            razorpayOrderId: rzpData.id,
+            eventType: 'order_created',
+            status: 'created',
+            amountPaise: Number(rzpData.amount || amountInPaise),
+            currency: rzpData.currency || 'INR',
+            userEmail: body?.customer?.email,
+            meta: { mode, receipt: safeReceipt }
+          });
+
+          // Preserve optional Pipedream order tracking (non-blocking)
+          if (rzpCfg.pipedreamWebhookUrl && isSafePublicHttpsUrl(rzpCfg.pipedreamWebhookUrl)) {
+            fetch(rzpCfg.pipedreamWebhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'order.created',
+                order_id: rzpData.id,
+                amount: Number(rzpData.amount || amountInPaise),
+                currency: rzpData.currency || 'INR',
+                receipt: safeReceipt,
+                mode,
+                timestamp: new Date().toISOString()
+              })
+            }).catch(() => {});
           }
 
           return jsonResponse({
             success: true,
-            order_id: orderId,
-            amount: amountInPaise,
-            currency: 'INR',
-            key_id: env.RAZORPAY_KEY_ID || 'rzp_live_TS3u0sJ2yf9X6A'
+            order_id: rzpData.id,
+            amount: Number(rzpData.amount || amountInPaise),
+            currency: rzpData.currency || 'INR',
+            key_id: keyId,
+            mode,
+            receipt: safeReceipt
           });
         } catch (err: any) {
-          return jsonResponse({ success: false, error: err.message }, 500);
+          return jsonResponse({
+            success: false,
+            endpoint: '/api/payment/create-order',
+            errorCode: 'CREATE_ORDER_EXCEPTION',
+            errorDescription: err?.message || 'Unexpected error creating Razorpay order',
+            error: 'Unable to initialize payment gateway right now.'
+          }, 500);
         }
       }
 
       if (pathname === '/api/payment/verify' && request.method === 'POST') {
         try {
-          const body: any = await request.json();
+          const body: any = await request.json().catch(() => ({}));
           const { razorpay_order_id, razorpay_payment_id, razorpay_signature, mockTestUnlock, order_data } = body || {};
           if (!razorpay_order_id || !razorpay_payment_id) {
-            return jsonResponse({ success: false, message: 'Missing required payment parameters' }, 400);
+            return jsonResponse({
+              success: false,
+              endpoint: '/api/payment/verify',
+              errorCode: 'MISSING_PARAMETERS',
+              message: 'Missing required payment verification parameters.'
+            }, 400);
           }
 
+          const rzpCfgVerify = await resolveWorkerRazorpayConfig(env, db);
+          const keyId = rzpCfgVerify.keyId;
+          const keySecret = rzpCfgVerify.keySecret;
+          const allowSandbox = env.ALLOW_SANDBOX_PAYMENTS === 'true';
+
+          // Idempotency check: if already verified in payment_events, return success without double-fulfilment
+          try {
+            const dup: any = await db
+              .prepare(`SELECT id, razorpay_order_id FROM payment_events WHERE razorpay_payment_id = ?1 AND event_type = 'payment_verified' LIMIT 1`)
+              .bind(String(razorpay_payment_id))
+              .first();
+            if (dup?.id) {
+              return jsonResponse({
+                success: true,
+                verified: true,
+                alreadyVerified: true,
+                message: 'Payment already verified.',
+                paymentId: razorpay_payment_id,
+                orderId: razorpay_order_id
+              });
+            }
+          } catch {}
+
           let isValid = false;
-          const allowSandbox = env.ALLOW_SANDBOX_PAYMENTS === 'true' || !env.RAZORPAY_KEY_SECRET;
-          if (razorpay_signature && env.RAZORPAY_KEY_SECRET && razorpay_signature !== 'sandbox_verified_signature') {
-            const expected = await hmacSha256Hex(env.RAZORPAY_KEY_SECRET, `${razorpay_order_id}|${razorpay_payment_id}`);
-            isValid = expected === String(razorpay_signature);
-          } else if (razorpay_signature === 'sandbox_verified_signature' && allowSandbox) {
+          if (razorpay_signature === 'sandbox_verified_signature' && allowSandbox) {
             isValid = Boolean(String(razorpay_payment_id).startsWith('pay_'));
+          } else {
+            if (!keySecret) {
+              return jsonResponse({
+                success: false,
+                endpoint: '/api/payment/verify',
+                errorCode: 'RAZORPAY_NOT_CONFIGURED',
+                message: 'Payment verification secret is not configured on the server.'
+              }, 503);
+            }
+            if (!razorpay_signature) {
+              return jsonResponse({
+                success: false,
+                endpoint: '/api/payment/verify',
+                errorCode: 'MISSING_SIGNATURE',
+                message: 'Missing Razorpay payment signature.'
+              }, 400);
+            }
+            const expected = await hmacSha256Hex(keySecret, `${razorpay_order_id}|${razorpay_payment_id}`);
+            isValid = timingSafeEqualHex(expected, String(razorpay_signature));
           }
 
           if (!isValid) {
-            return jsonResponse({ success: false, message: 'Payment verification failed. Invalid HMAC signature.' }, 400);
+            await logPaymentEvent(db, {
+              razorpayOrderId: razorpay_order_id,
+              razorpayPaymentId: razorpay_payment_id,
+              eventType: 'payment_verify_failed',
+              status: 'failed',
+              userEmail: order_data?.userEmail,
+              errorCode: 'INVALID_SIGNATURE',
+              errorDescription: 'HMAC SHA-256 signature verification failed.'
+            });
+            return jsonResponse({
+              success: false,
+              endpoint: '/api/payment/verify',
+              errorCode: 'INVALID_SIGNATURE',
+              message: 'Payment verification failed. Signature mismatch.'
+            }, 400);
           }
 
+          // Cross-check payment status with Razorpay API when real credentials exist (best-effort)
+          let verifiedAmountPaise = Math.round(Number(order_data?.amount || 0) * 100);
+          if (keyId && keySecret && !String(razorpay_signature).includes('sandbox_verified')) {
+            try {
+              const auth = btoa(`${keyId}:${keySecret}`);
+              const pResp = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(String(razorpay_payment_id))}`, {
+                headers: { 'Authorization': `Basic ${auth}` }
+              });
+              if (pResp.ok) {
+                const pData: any = await pResp.json();
+                if (pData?.status === 'failed') {
+                  return jsonResponse({
+                    success: false,
+                    endpoint: '/api/payment/verify',
+                    errorCode: pData?.error_code || 'PAYMENT_FAILED',
+                    message: pData?.error_description || 'Payment failed at gateway.'
+                  }, 400);
+                }
+                if (pData?.amount) verifiedAmountPaise = Number(pData.amount);
+              }
+            } catch {}
+          }
+
+          // Persist verified Mock Test / Pass purchase server-side
           if (mockTestUnlock?.testId && (mockTestUnlock?.userEmail || mockTestUnlock?.userId)) {
             const now = new Date().toISOString();
-            const purchase = {
-              id: `purch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              userId: mockTestUnlock.userId || mockTestUnlock.userEmail,
-              userEmail: String(mockTestUnlock.userEmail || '').toLowerCase().trim(),
-              testId: mockTestUnlock.testId,
-              packageType: mockTestUnlock.packageType || undefined,
-              amount: Number(mockTestUnlock.amount || order_data?.amount || 0),
+            const buyerEmail = String(mockTestUnlock.userEmail || '').toLowerCase().trim();
+            const existingPurch: any = await db
+              .prepare(`SELECT id FROM mock_purchases WHERE user_email = ?1 AND test_id = ?2 LIMIT 1`)
+              .bind(buyerEmail, mockTestUnlock.testId)
+              .first()
+              .catch(() => null);
+            if (!existingPurch?.id) {
+              const purchase = {
+                id: `purch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                userId: mockTestUnlock.userId || buyerEmail,
+                userEmail: buyerEmail,
+                testId: mockTestUnlock.testId,
+                packageType: mockTestUnlock.packageType || undefined,
+                amount: Number(mockTestUnlock.amount || order_data?.amount || 0),
+                paymentId: razorpay_payment_id,
+                orderId: razorpay_order_id,
+                verifiedServerSide: true,
+                purchasedAt: now
+              };
+              await db
+                .prepare(
+                  `INSERT OR REPLACE INTO mock_purchases (id, user_id, user_email, test_id, data, purchased_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
+                )
+                .bind(purchase.id, purchase.userId, purchase.userEmail, purchase.testId, JSON.stringify(purchase), now)
+                .run();
+            }
+          }
+
+          // Persist verified Order record in Cloudflare D1 (idempotent)
+          let savedOrderId = order_data?.id || `NMD-${Date.now()}`;
+          if (order_data && (order_data.userEmail || order_data.items)) {
+            const saveRes = await upsertVerifiedOrderInD1(db, {
+              ...order_data,
+              id: order_data.id || savedOrderId,
+              totalAmount: Number(order_data.amount || order_data.totalAmount || (verifiedAmountPaise / 100)),
               paymentId: razorpay_payment_id,
-              orderId: razorpay_order_id,
-              verifiedServerSide: true,
-              purchasedAt: now
-            };
-            await db
-              .prepare(
-                `INSERT OR REPLACE INTO mock_purchases (id, user_id, user_email, test_id, data, purchased_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
-              )
-              .bind(purchase.id, purchase.userId, purchase.userEmail, purchase.testId, JSON.stringify(purchase), now)
-              .run();
+              razorpayOrderId: razorpay_order_id,
+              paymentStatus: 'paid',
+              status: order_data.status || 'new'
+            });
+            savedOrderId = saveRes.orderId;
+
+            if (saveRes.inserted) {
+              // Non-blocking notifications (only on first verification to prevent duplicates)
+              const orderForNotify = {
+                ...order_data,
+                id: savedOrderId,
+                totalAmount: Number(order_data.amount || order_data.totalAmount || (verifiedAmountPaise / 100)),
+                paymentId: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                paymentStatus: 'paid'
+              };
+              sendWorkerTelegramOrderNotification(env, db, orderForNotify).catch(() => {});
+              sendBrevoOrderEmail(env, orderForNotify).catch(() => {});
+            }
+          }
+
+          await logPaymentEvent(db, {
+            razorpayOrderId: razorpay_order_id,
+            razorpayPaymentId: razorpay_payment_id,
+            eventType: 'payment_verified',
+            status: 'paid',
+            amountPaise: verifiedAmountPaise,
+            userEmail: order_data?.userEmail,
+            meta: { mode: getRazorpayMode(keyId), orderId: savedOrderId }
+          });
+
+          if (rzpCfgVerify.pipedreamWebhookUrl && isSafePublicHttpsUrl(rzpCfgVerify.pipedreamWebhookUrl)) {
+            fetch(rzpCfgVerify.pipedreamWebhookUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                event: 'payment.verified',
+                razorpay_order_id,
+                razorpay_payment_id,
+                order_id: savedOrderId,
+                amount_paise: verifiedAmountPaise,
+                timestamp: new Date().toISOString()
+              })
+            }).catch(() => {});
           }
 
           return jsonResponse({
             success: true,
+            verified: true,
             message: 'Payment verified successfully',
             paymentId: razorpay_payment_id,
-            orderId: razorpay_order_id
+            orderId: razorpay_order_id,
+            storeOrderId: savedOrderId,
+            mode: getRazorpayMode(keyId)
           });
         } catch (err: any) {
-          return jsonResponse({ success: false, error: err.message }, 500);
+          return jsonResponse({
+            success: false,
+            endpoint: '/api/payment/verify',
+            errorCode: 'VERIFY_EXCEPTION',
+            error: err?.message || 'Verification server error'
+          }, 500);
         }
+      }
+
+      if (pathname === '/api/payment/webhook' && request.method === 'POST') {
+        try {
+          const rawBody = await request.text();
+          const signature = request.headers.get('x-razorpay-signature') || '';
+          const webhookSecret = String(env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+          if (!webhookSecret) {
+            return jsonResponse({ success: false, error: 'RAZORPAY_WEBHOOK_SECRET not configured' }, 503);
+          }
+          const expected = await hmacSha256Hex(webhookSecret, rawBody);
+          if (!signature || !timingSafeEqualHex(expected, signature)) {
+            return jsonResponse({ success: false, error: 'Invalid webhook signature' }, 401);
+          }
+          const payload: any = JSON.parse(rawBody || '{}');
+          const evtName = String(payload?.event || '');
+          const paymentEntity = payload?.payload?.payment?.entity || {};
+          const orderEntity = payload?.payload?.order?.entity || {};
+          const rzpOrderId = paymentEntity.order_id || orderEntity.id || '';
+          const rzpPaymentId = paymentEntity.id || '';
+          const amountPaise = Number(paymentEntity.amount || orderEntity.amount || 0);
+
+          if (evtName === 'payment.captured' || evtName === 'order.paid') {
+            await logPaymentEvent(db, {
+              razorpayOrderId: rzpOrderId,
+              razorpayPaymentId: rzpPaymentId,
+              eventType: `webhook_${evtName}`,
+              status: 'paid',
+              amountPaise,
+              userEmail: paymentEntity.email
+            });
+            // Mark matching existing order as paid if found (never downgrade or invent empty orders)
+            if (rzpOrderId) {
+              try {
+                const cols = await getTableCols(db, 'orders');
+                const match: any = cols.has('razorpayOrderId')
+                  ? await db.prepare(`SELECT id FROM orders WHERE razorpayOrderId = ?1 LIMIT 1`).bind(String(rzpOrderId)).first()
+                  : await db.prepare(`SELECT id, data FROM orders WHERE data LIKE ?1 LIMIT 1`).bind(`%${rzpOrderId}%`).first();
+                if (match?.id) {
+                  let parsed: any = {};
+                  try { parsed = match.data ? JSON.parse(match.data) : {}; } catch {}
+                  parsed.paymentStatus = 'paid';
+                  if (rzpPaymentId) parsed.paymentId = rzpPaymentId;
+                  parsed.webhookVerifiedAt = new Date().toISOString();
+                  if (cols.has('data')) {
+                    await db.prepare(`UPDATE orders SET data = ?1, updated_at = ?2 WHERE id = ?3`).bind(JSON.stringify(parsed), parsed.webhookVerifiedAt, match.id).run().catch(() => {});
+                  }
+                  if (cols.has('paymentStatus')) {
+                    await db.prepare(`UPDATE orders SET paymentStatus = 'paid', paymentId = ?1 WHERE id = ?2`).bind(rzpPaymentId || parsed.paymentId || '', match.id).run().catch(() => {});
+                  }
+                }
+              } catch {}
+            }
+          } else if (evtName === 'payment.failed') {
+            await logPaymentEvent(db, {
+              razorpayOrderId: rzpOrderId,
+              razorpayPaymentId: rzpPaymentId,
+              eventType: 'webhook_payment_failed',
+              status: 'failed',
+              amountPaise,
+              userEmail: paymentEntity.email,
+              errorCode: paymentEntity.error_code || '',
+              errorDescription: paymentEntity.error_description || ''
+            });
+          } else {
+            await logPaymentEvent(db, {
+              razorpayOrderId: rzpOrderId,
+              razorpayPaymentId: rzpPaymentId,
+              eventType: `webhook_${evtName || 'other'}`,
+              status: 'info',
+              amountPaise
+            });
+          }
+          return jsonResponse({ success: true, received: true, event: evtName });
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message || 'Webhook processing error' }, 500);
+        }
+      }
+
+      if (pathname === '/api/payment/failure' && request.method === 'POST') {
+        try {
+          const body: any = await request.json().catch(() => ({}));
+          await logPaymentEvent(db, {
+            razorpayOrderId: body?.razorpay_order_id || body?.orderId,
+            razorpayPaymentId: body?.razorpay_payment_id || body?.paymentId,
+            eventType: String(body?.eventType || 'client_payment_failed').slice(0, 60),
+            status: 'failed',
+            amountPaise: Number(body?.amountPaise || 0),
+            userEmail: body?.userEmail,
+            errorCode: body?.errorCode || body?.code,
+            errorDescription: body?.errorDescription || body?.description || body?.reason,
+            meta: { step: body?.step, endpoint: body?.endpoint, httpStatus: body?.httpStatus }
+          });
+          return jsonResponse({ success: true, logged: true });
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message }, 500);
+        }
+      }
+
+      if (pathname === '/api/admin/payment-settings') {
+        if (request.method === 'GET') {
+          const auth = isStrictAdminRequest(request, env);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Admin access required.' }, 403);
+          const cfg = await resolveWorkerRazorpayConfig(env, db);
+          let verifiedOk: boolean | null = null;
+          let verifyError: string | null = null;
+          if (url.searchParams.get('verify') === '1' && cfg.keyId && cfg.keySecret && cfg.mode !== 'unconfigured') {
+            try {
+              const basicAuth = btoa(`${cfg.keyId}:${cfg.keySecret}`);
+              const checkResp = await fetch('https://api.razorpay.com/v1/orders?count=1', {
+                headers: { Authorization: `Basic ${basicAuth}` }
+              });
+              if (checkResp.ok) {
+                verifiedOk = true;
+              } else {
+                verifiedOk = false;
+                const errData: any = await checkResp.json().catch(() => ({}));
+                verifyError = errData?.error?.description || `HTTP ${checkResp.status}`;
+              }
+            } catch (e: any) {
+              verifiedOk = false;
+              verifyError = e?.message || 'Network error checking Razorpay';
+            }
+          }
+          return jsonResponse({
+            success: true,
+            keyId: cfg.keyId,
+            mode: cfg.mode,
+            source: cfg.source,
+            hasKeySecret: Boolean(cfg.keySecret),
+            keySecretMasked: maskSecretValue(cfg.keySecret),
+            pipedreamWebhookUrl: cfg.pipedreamWebhookUrl,
+            webhookConfigured: Boolean(cfg.webhookSecret),
+            lastVerifiedAt: cfg.lastVerifiedAt,
+            verifiedOk,
+            verifyError
+          });
+        }
+        if (request.method === 'POST') {
+          const body: any = await request.json().catch(() => ({}));
+          const auth = isStrictAdminRequest(request, env, body);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Admin access required.' }, 403);
+
+          const existing = (await getStoreConfigJson(db, 'razorpay_private_config').catch(() => null)) || {};
+          const newKeyId = cleanSecretValue(body?.keyId);
+          const newKeySecret = cleanSecretValue(body?.keySecret);
+          const newPipedreamUrl = cleanSecretValue(body?.pipedreamWebhookUrl);
+
+          if (newPipedreamUrl && !isSafePublicHttpsUrl(newPipedreamUrl)) {
+            return jsonResponse({ success: false, error: 'Pipedream Webhook URL must be a valid public https:// URL.' }, 400);
+          }
+          if (newKeyId && !newKeyId.startsWith('rzp_test_') && !newKeyId.startsWith('rzp_live_')) {
+            return jsonResponse({ success: false, error: 'Razorpay Key ID must start with rzp_test_ or rzp_live_.' }, 400);
+          }
+
+          const effectiveKeyId = newKeyId || existing.keyId || '';
+          const effectiveKeySecret = newKeySecret || existing.keySecret || '';
+          let lastVerifiedAt = existing.lastVerifiedAt || '';
+
+          if (newKeyId || newKeySecret) {
+            if (!effectiveKeyId || !effectiveKeySecret) {
+              return jsonResponse({
+                success: false,
+                error: 'Please enter both Razorpay Key ID and Razorpay Key Secret to activate payments.'
+              }, 400);
+            }
+            const basicAuth = btoa(`${effectiveKeyId}:${effectiveKeySecret}`);
+            const verifyResp = await fetch('https://api.razorpay.com/v1/orders?count=1', {
+              headers: { Authorization: `Basic ${basicAuth}` }
+            });
+            if (!verifyResp.ok) {
+              const errData: any = await verifyResp.json().catch(() => ({}));
+              const desc = errData?.error?.description || `HTTP ${verifyResp.status}`;
+              return jsonResponse({
+                success: false,
+                errorCode: verifyResp.status === 401 ? 'RAZORPAY_AUTH_FAILED' : 'RAZORPAY_VERIFY_FAILED',
+                errorDescription: `Razorpay rejected these keys (${desc}). Double-check that Key ID and Key Secret match and are active.`
+              }, verifyResp.status === 401 ? 401 : 400);
+            }
+            lastVerifiedAt = new Date().toISOString();
+          }
+
+          const updated = {
+            ...existing,
+            ...(effectiveKeyId ? { keyId: effectiveKeyId } : {}),
+            ...(effectiveKeySecret ? { keySecret: effectiveKeySecret } : {}),
+            pipedreamWebhookUrl: newPipedreamUrl,
+            ...(lastVerifiedAt ? { lastVerifiedAt } : {}),
+            updatedBy: auth.email,
+            updatedAt: new Date().toISOString()
+          };
+          await db
+            .prepare(`INSERT OR REPLACE INTO store_config (key, value, updated_at) VALUES ('razorpay_private_config', ?1, ?2)`)
+            .bind(JSON.stringify(updated), updated.updatedAt)
+            .run();
+
+          const cfg = await resolveWorkerRazorpayConfig(env, db);
+          return jsonResponse({
+            success: true,
+            message: (newKeyId || newKeySecret)
+              ? `Verified & saved! Razorpay ${cfg.mode.toUpperCase()} mode is now active on checkout.`
+              : 'Pipedream webhook URL saved on server.',
+            keyId: cfg.keyId,
+            mode: cfg.mode,
+            source: cfg.source,
+            hasKeySecret: Boolean(cfg.keySecret),
+            keySecretMasked: maskSecretValue(cfg.keySecret),
+            pipedreamWebhookUrl: cfg.pipedreamWebhookUrl,
+            webhookConfigured: Boolean(cfg.webhookSecret),
+            lastVerifiedAt: cfg.lastVerifiedAt
+          });
+        }
+        if (request.method === 'DELETE') {
+          const auth = isStrictAdminRequest(request, env);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Admin access required.' }, 403);
+          await db.prepare(`DELETE FROM store_config WHERE key = 'razorpay_private_config'`).run();
+          return jsonResponse({ success: true, message: 'Cleared Admin Panel override.' });
+        }
+      }
+
+      if (pathname === '/api/admin/payment-settings/test-pipedream' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const auth = isStrictAdminRequest(request, env, body);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Admin access required.' }, 403);
+        const url = cleanSecretValue(body?.pipedreamWebhookUrl);
+        if (!url || !isSafePublicHttpsUrl(url)) {
+          return jsonResponse({ success: false, error: 'Please enter a valid public https:// Pipedream URL.' }, 400);
+        }
+        try {
+          const pingResp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              event: 'admin.test_ping',
+              source: 'neetmbbsdoctors_admin',
+              timestamp: new Date().toISOString()
+            })
+          });
+          return jsonResponse({ success: pingResp.ok, status: pingResp.status, error: pingResp.ok ? undefined : `Endpoint returned HTTP ${pingResp.status}` });
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message || 'Could not reach Pipedream endpoint.' }, 502);
+        }
+      }
+
+      if (pathname === '/api/admin/payment-settings/test-order' && request.method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const auth = isStrictAdminRequest(request, env, body);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Admin access required.' }, 403);
+        const cfg = await resolveWorkerRazorpayConfig(env, db);
+        if (!cfg.keyId || !cfg.keySecret || cfg.mode === 'unconfigured') {
+          return jsonResponse({
+            success: false,
+            errorCode: 'RAZORPAY_NOT_CONFIGURED',
+            error: 'Razorpay Key ID and Key Secret are not configured yet.'
+          }, 503);
+        }
+        try {
+          const authHeader = `Basic ${btoa(`${cfg.keyId}:${cfg.keySecret}`)}`;
+          const rzpResp = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              amount: 100,
+              currency: 'INR',
+              receipt: `health_${Date.now()}`.slice(0, 40),
+              notes: { purpose: 'admin_health_check_unpaid' }
+            })
+          });
+          const data: any = await rzpResp.json().catch(() => ({}));
+          if (!rzpResp.ok || !data?.id) {
+            return jsonResponse({
+              success: false,
+              httpStatus: rzpResp.status,
+              errorCode: rzpResp.status === 401 ? 'RAZORPAY_AUTH_FAILED' : (data?.error?.code || `HTTP_${rzpResp.status}`),
+              error: data?.error?.description || `Razorpay rejected test order (HTTP ${rzpResp.status}).`,
+              mode: cfg.mode,
+              source: cfg.source
+            }, rzpResp.status === 401 ? 401 : 502);
+          }
+          await logPaymentEvent(db, {
+            razorpayOrderId: data.id,
+            eventType: 'admin_health_test_order',
+            status: 'verified_ok',
+            amountPaise: 100,
+            userEmail: auth.email,
+            meta: { mode: cfg.mode, source: cfg.source }
+          });
+          return jsonResponse({
+            success: true,
+            orderId: data.id,
+            amountPaise: Number(data.amount || 100),
+            currency: data.currency || 'INR',
+            mode: cfg.mode,
+            source: cfg.source,
+            checkedAt: new Date().toISOString()
+          });
+        } catch (err: any) {
+          return jsonResponse({ success: false, error: err?.message || 'Could not reach Razorpay API.' }, 502);
+        }
+      }
+
+      if (pathname === '/api/admin/payment-diagnostics' && request.method === 'GET') {
+        const auth = isStrictAdminRequest(request, env);
+        if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+        const cfg = await resolveWorkerRazorpayConfig(env, db);
+        let events: any[] = [];
+        try {
+          const res = await db.prepare(`SELECT id, razorpay_order_id, razorpay_payment_id, event_type, status, amount_paise, currency, error_code, error_description, created_at FROM payment_events ORDER BY created_at DESC LIMIT 25`).all();
+          events = res.results || [];
+        } catch {}
+        return jsonResponse({
+          success: true,
+          razorpayConfigured: Boolean(cfg.keyId && cfg.keySecret && cfg.mode !== 'unconfigured'),
+          mode: cfg.mode,
+          source: cfg.source,
+          keyIdMasked: maskRazorpayKeyId(cfg.keyId),
+          webhookConfigured: Boolean(cfg.webhookSecret),
+          brevoConfigured: Boolean(env.BREVO_API_KEY),
+          telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+          pipedreamConfigured: Boolean(cfg.pipedreamWebhookUrl),
+          recentEvents: events
+        });
       }
 
       // -------------------------------------------------------------
@@ -4236,7 +5082,7 @@ export default {
         const [
           productsTotal, mockTestsTotal, mockQuestionsRows, categoriesTotal,
           ordersTotal, usersTotal, bannersTotal, couponsTotal, reviewsTotal,
-          supportTotal, mockPurchasesTotal, paidAttemptsTotal, trialAttemptsTotal, parserJobsTotal
+          supportTotal, mockPurchasesTotal, paidAttemptsTotal, trialAttemptsTotal, parserJobsTotal, paymentEventsTotal
         ] = await Promise.all([
           safeCount('products'),
           safeCount('mock_tests'),
@@ -4251,7 +5097,8 @@ export default {
           safeCount('mock_purchases'),
           safeCount('mock_test_attempts'),
           safeCount('free_trial_attempts'),
-          safeCount('parser2_jobs')
+          safeCount('parser2_jobs'),
+          safeCount('payment_events')
         ]);
         const productsList = await getAllProductsFromD1(db, false);
         const testsList = await getAllTestsFromD1(db);
@@ -4280,6 +5127,7 @@ export default {
             reviews: { total: reviewsTotal },
             supportMessages: { total: supportTotal },
             mockPurchases: { total: mockPurchasesTotal },
+            paymentEvents: { total: paymentEventsTotal },
             paidAttempts: { total: paidAttemptsTotal },
             freeTrialAttempts: { total: trialAttemptsTotal },
             parser2Jobs: { total: parserJobsTotal }
@@ -4524,17 +5372,21 @@ export default {
             '@id': `${CANONICAL_ORIGIN}/#website`,
             url: `${CANONICAL_ORIGIN}/`,
             name: 'NEET MBBS Doctors',
+            alternateName: 'neetmbbsdoctors',
             inLanguage: 'en-IN',
             description: seoDefaults.defaultDescription
           },
           {
-            '@type': 'EducationalOrganization',
+            '@type': 'Organization',
             '@id': `${CANONICAL_ORIGIN}/#organization`,
             name: 'NEET MBBS Doctors',
+            alternateName: 'neetmbbsdoctors',
             url: `${CANONICAL_ORIGIN}/`,
             logo: {
               '@type': 'ImageObject',
-              url: `${CANONICAL_ORIGIN}/logo.svg`
+              url: `${CANONICAL_ORIGIN}/favicon-512x512.png`,
+              width: 512,
+              height: 512
             },
             sameAs: [
               'https://t.me/neetmbbsdoctors',

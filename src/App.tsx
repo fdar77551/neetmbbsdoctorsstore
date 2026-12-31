@@ -461,14 +461,14 @@ export default function App() {
         setCurrentScreen('orders');
       } else if (path === 'my-pdfs') {
         setCurrentScreen('pdfs');
-      } else if (path === 'pdfs' || path === 'softcopy-pdf' || path === 'notes') {
+      } else if (path === 'pdfs' || path === 'pdf-materials' || path === 'softcopy-pdf' || path === 'notes') {
         setSelectedFormat('pdf');
         setCurrentScreen('format-listing');
       } else if (path === 'account' || path === 'profile') {
         setCurrentScreen('account');
       } else if (path === 'admin') {
         setCurrentScreen('admin');
-      } else if (path === 'books') {
+      } else if (path === 'books' || path === 'products') {
         setSelectedFormat('book');
         setCurrentScreen('format-listing');
       } else if (path === 'login' || path === 'signup') {

@@ -57,6 +57,7 @@ import {
   Crown,
   FolderOpen
 } from 'lucide-react';
+import { AdminRazorpaySettingsCard } from './AdminRazorpaySettingsCard';
 import { Product, Order, UserProfile, ProductType, OrderStatus, BannerSlide, SupportMessage, StoreConfig, NeetSubject, NeetMaterialType, UserNeetPass, NeetPassPlan, NeetPassSubjectKey, CloudflareR2Config, MockTest, MockQuestion, MockTestType } from '../types';
 import { 
   addProduct, 
@@ -5974,6 +5975,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Card 3.2: Razorpay Online Payment & Pipedream Automation */}
+            <AdminRazorpaySettingsCard adminEmail={adminEmail || 'fdar77551@gmail.com'} />
 
             {/* Card 3.5: Home Page Format Selection Card Images (Hardcopy & Softcopy) */}
             <div className="bg-white p-4 sm:p-5 rounded-2xl border border-slate-200 space-y-4 shadow-2xs">

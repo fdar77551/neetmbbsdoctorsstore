@@ -46,9 +46,49 @@ const upload = multer({
   }
 });
 
-// Configuration (Live Production Razorpay Credentials)
-const RAZORPAY_KEY_ID = process.env.RAZORPAY_KEY_ID || "rzp_live_TS3u0sJ2yf9X6A";
-const RAZORPAY_KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "J0Vq8ih9V8dkiaunKk5HCPlr";
+// Configuration (admin-saved server override takes priority over env vars; never hardcode live secrets)
+const PAYMENT_ADMIN_EMAILS = new Set(
+  String(process.env.ADMIN_EMAIL || "fdar77551@gmail.com,shahzaibhusain6@gmail.com")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+const cleanEnvSecret = (val?: string) => String(val || "").trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+const isStrictAdminReq = (req: any): boolean => {
+  const email = String(req.headers?.["x-user-email"] || req.body?.adminEmail || "").trim().toLowerCase();
+  return Boolean(email && PAYMENT_ADMIN_EMAILS.has(email));
+};
+const isSafePublicHttpsUrl = (raw: string): boolean => {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    if (!h || h === "localhost" || h.endsWith(".local") || h.includes(":")) return false;
+    if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(h)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+};
+const maskSecret = (val?: string) => {
+  const s = String(val || "");
+  if (!s) return "";
+  return s.length <= 4 ? "••••" : `${"•".repeat(Math.min(16, s.length - 4))}${s.slice(-4)}`;
+};
+const getRazorpayCredentials = (dbOverride?: DatabaseSchema) => {
+  const saved = (dbOverride || (typeof loadDatabase === "function" ? (() => { try { return loadDatabase(); } catch { return null; } })() : null))?.private_payment_config;
+  const envKeyId = cleanEnvSecret(process.env.RAZORPAY_KEY_ID);
+  const envKeySecret = cleanEnvSecret(process.env.RAZORPAY_KEY_SECRET);
+  const webhookSecret = cleanEnvSecret(process.env.RAZORPAY_WEBHOOK_SECRET);
+  const hasSavedPair = Boolean(saved?.keyId && saved?.keySecret);
+  const keyId = hasSavedPair ? cleanEnvSecret(saved.keyId) : envKeyId;
+  const keySecret = hasSavedPair ? cleanEnvSecret(saved.keySecret) : envKeySecret;
+  const pipedreamWebhookUrl = cleanEnvSecret(saved?.pipedreamWebhookUrl) || cleanEnvSecret(process.env.PIPEDREAM_WEBHOOK_URL) || "https://eokr7i7r2t9fttx.m.pipedream.net";
+  const mode: "test" | "live" | "unconfigured" = keyId.startsWith("rzp_test_") ? "test" : keyId.startsWith("rzp_live_") ? "live" : "unconfigured";
+  const source: "admin_panel" | "env_secret" | "unconfigured" = hasSavedPair ? "admin_panel" : (envKeyId && envKeySecret) ? "env_secret" : "unconfigured";
+  return { keyId, keySecret, webhookSecret, pipedreamWebhookUrl, mode, source, lastVerifiedAt: saved?.lastVerifiedAt || null };
+};
 const PIPEDREAM_WEBHOOK_URL = process.env.PIPEDREAM_WEBHOOK_URL || "https://eokr7i7r2t9fttx.m.pipedream.net";
 
 let CLOUDFLARE_R2_ACCESS_KEY = process.env.CLOUDFLARE_R2_ACCESS_KEY || "887e302ecc7e249de5f16198ddfb7bd4";
@@ -95,7 +135,14 @@ initR2Client();
 // In-Memory Fast Cache for Uploaded Files
 const fileBufferCache = new Map<string, { buffer: Buffer; contentType: string }>();
 
-app.use(express.json({ limit: "150mb" }));
+app.use(express.json({
+  limit: "150mb",
+  verify: (req: any, _res, buf) => {
+    if (req.originalUrl?.startsWith("/api/payment/webhook")) {
+      req.rawBody = buf.toString("utf8");
+    }
+  }
+}));
 app.use(express.urlencoded({ extended: true, limit: "150mb" }));
 
 // -------------------------------------------------------------
@@ -125,6 +172,14 @@ interface DatabaseSchema {
   deleted_product_ids?: string[];
   free_trial_config?: any;
   free_trial_attempts?: any[];
+  private_payment_config?: {
+    keyId?: string;
+    keySecret?: string;
+    pipedreamWebhookUrl?: string;
+    lastVerifiedAt?: string;
+    updatedBy?: string;
+    updatedAt?: string;
+  };
 }
 
 const SEED_PRODUCTS: any[] = [];
@@ -1125,23 +1180,29 @@ async function sendTelegramOrderNotification(order: any, customBotToken?: string
 
 // Health Check
 app.get("/api/health", (_req, res) => {
+  const rzp = getRazorpayCredentials();
   res.json({
     status: "ok",
     service: "NEET MBBS Doctors Store API",
-    razorpayConfigured: Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET),
+    razorpayConfigured: Boolean(rzp.keyId && rzp.keySecret && rzp.mode !== "unconfigured"),
+    razorpayMode: rzp.mode,
+    razorpaySource: rzp.source,
     r2Configured: Boolean(r2Client),
-    pipedreamConfigured: Boolean(PIPEDREAM_WEBHOOK_URL),
+    pipedreamConfigured: Boolean(rzp.pipedreamWebhookUrl),
     telegramConfigured: Boolean(TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN),
     timestamp: new Date().toISOString()
   });
 });
 
-// Config Endpoint for public client info
+// Config Endpoint for public client info (NEVER exposes keySecret)
 app.get("/api/config", (_req, res) => {
   const db = loadDatabase();
   const savedCf = db.settings?.cloudflare || {};
+  const rzp = getRazorpayCredentials(db);
   res.json({
-    razorpayKeyId: RAZORPAY_KEY_ID,
+    razorpayKeyId: rzp.keyId,
+    razorpayConfigured: Boolean(rzp.keyId && rzp.keySecret && rzp.mode !== "unconfigured"),
+    razorpayMode: rzp.mode,
     r2Endpoint: savedCf.s3Endpoint || CLOUDFLARE_R2_ENDPOINT,
     bucket: savedCf.bucketName || CLOUDFLARE_R2_BUCKET,
     r2AccessKeyId: savedCf.accessKeyId || CLOUDFLARE_R2_ACCESS_KEY,
@@ -1149,7 +1210,7 @@ app.get("/api/config", (_req, res) => {
     cfAccountId: savedCf.accountId || CF_ACCOUNT_ID,
     r2PublicDevUrl: savedCf.publicDevUrl || CLOUDFLARE_R2_PUBLIC_DEV_URL,
     r2CustomCdn: savedCf.customCdnDomain !== undefined ? savedCf.customCdnDomain : CLOUDFLARE_CUSTOM_CDN,
-    pipedreamUrl: PIPEDREAM_WEBHOOK_URL,
+    pipedreamUrl: rzp.pipedreamWebhookUrl,
     telegramBot: "NeetMbbsDoctorsStoreBot",
     telegramAdminChatIds: TELEGRAM_ADMIN_CHAT_IDS,
     isTelegramConfigured: Boolean(TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN)
@@ -1390,135 +1451,204 @@ app.post("/api/telegram/send-batch-invoices", async (req, res) => {
   }
 });
 
-// 1. Create Razorpay Order
+// 1. Create Razorpay Order (Official Orders API — NEVER fabricates fake order IDs)
 app.post("/api/payment/create-order", async (req, res) => {
   try {
-    const { amount, receipt, notes, customer } = req.body;
-    
-    if (!amount || amount <= 0) {
-      return res.status(400).json({ error: "Invalid order amount" });
+    const { amount, receipt, notes, customer } = req.body || {};
+    const rawAmount = Number(amount);
+
+    if (!Number.isFinite(rawAmount) || rawAmount < 1 || rawAmount > 500000) {
+      return res.status(400).json({
+        success: false,
+        endpoint: "/api/payment/create-order",
+        errorCode: "INVALID_AMOUNT",
+        errorDescription: "Order amount must be between ₹1 and ₹5,00,000.",
+        error: "Invalid order amount"
+      });
     }
 
-    const amountInPaise = Math.round(Number(amount) * 100);
-    let orderId = `order_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    const { keyId, keySecret, mode } = getRazorpayCredentials();
 
-    // If Razorpay live keys are configured, create the authentic order via Razorpay API
-    if (RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET) {
-      try {
-        const razorpayInstance = new Razorpay({
-          key_id: RAZORPAY_KEY_ID,
-          key_secret: RAZORPAY_KEY_SECRET
-        });
-
-        const rzpOrder = await razorpayInstance.orders.create({
-          amount: amountInPaise,
-          currency: "INR",
-          receipt: receipt || `rcpt_${Date.now()}`,
-          notes: notes || {}
-        });
-
-        if (rzpOrder && rzpOrder.id) {
-          orderId = rzpOrder.id;
-        }
-      } catch (rzpErr: any) {
-        console.warn("Razorpay API order creation notice:", rzpErr.message);
-      }
+    if (!keyId || !keySecret || mode === "unconfigured") {
+      return res.status(503).json({
+        success: false,
+        endpoint: "/api/payment/create-order",
+        httpStatus: 503,
+        errorCode: "RAZORPAY_NOT_CONFIGURED",
+        errorDescription: "RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is not set or invalid on this server.",
+        error: "Online payment is not configured on this server yet."
+      });
     }
 
-    // Forward order initiation to Pipedream webhook for server tracking
+    const amountInPaise = Math.round(rawAmount * 100);
+    const safeReceipt = String(receipt || `rcpt_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
+
+    let rzpOrder: any = null;
     try {
-      if (PIPEDREAM_WEBHOOK_URL) {
-        fetch(PIPEDREAM_WEBHOOK_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            event: "order.created",
-            order_id: orderId,
-            amount: amountInPaise,
-            currency: "INR",
-            receipt: receipt || `rcpt_${Date.now()}`,
-            customer: customer || {},
-            notes: notes || {},
-            timestamp: new Date().toISOString()
-          })
-        }).catch(err => console.warn("Pipedream order logging non-blocking error:", err.message));
-      }
-    } catch (e) {
-      console.warn("Pipedream fetch error:", e);
+      const razorpayInstance = new Razorpay({
+        key_id: keyId,
+        key_secret: keySecret
+      });
+      rzpOrder = await razorpayInstance.orders.create({
+        amount: amountInPaise,
+        currency: "INR",
+        receipt: safeReceipt,
+        notes: notes || {}
+      });
+    } catch (rzpErr: any) {
+      const rawStatus = Number(rzpErr?.statusCode || 502);
+      const errCode = rzpErr?.error?.code || rawStatus || "RAZORPAY_API_ERROR";
+      const errDesc = rzpErr?.error?.description || rzpErr?.description || rzpErr?.message || "Razorpay rejected order creation.";
+      const isAuthError = rawStatus === 401 || /authentication failed/i.test(String(errDesc));
+      const keyPrefix = keyId ? `${keyId.slice(0, 12)}...` : "none";
+      console.warn(`[Payment] Razorpay order create failed (status=${rawStatus}, code=${errCode}, mode=${mode}, key=${keyPrefix}): ${errDesc}`);
+      return res.status(isAuthError ? 401 : 502).json({
+        success: false,
+        endpoint: "/api/payment/create-order",
+        httpStatus: rawStatus,
+        errorCode: isAuthError ? "RAZORPAY_AUTH_FAILED" : String(errCode),
+        errorDescription: isAuthError
+          ? `Razorpay rejected the configured ${mode.toUpperCase()} API credentials (${keyPrefix}). Open Admin → Store Settings → Razorpay Online Payment and click "Save & Verify Keys" with an active matching pair.`
+          : String(errDesc),
+        mode,
+        error: isAuthError
+          ? "Payment gateway authentication failed. Update your active Razorpay Key ID and Secret in Admin → Store Settings."
+          : `Razorpay order creation failed: ${errDesc}`
+      });
+    }
+
+    if (!rzpOrder?.id || !String(rzpOrder.id).startsWith("order_")) {
+      return res.status(502).json({
+        success: false,
+        endpoint: "/api/payment/create-order",
+        errorCode: "MISSING_ORDER_ID",
+        errorDescription: "Razorpay API did not return a valid order_id.",
+        error: "Unable to create payment order."
+      });
+    }
+
+    // Preserve optional Pipedream tracking (non-blocking)
+    const activePipedreamUrl = getRazorpayCredentials().pipedreamWebhookUrl || PIPEDREAM_WEBHOOK_URL;
+    if (activePipedreamUrl && isSafePublicHttpsUrl(activePipedreamUrl)) {
+      fetch(activePipedreamUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "order.created",
+          order_id: rzpOrder.id,
+          amount: Number(rzpOrder.amount || amountInPaise),
+          currency: "INR",
+          receipt: safeReceipt,
+          mode,
+          customer: customer ? { name: customer.name, email: customer.email } : {},
+          timestamp: new Date().toISOString()
+        })
+      }).catch(() => {});
     }
 
     return res.json({
       success: true,
-      order_id: orderId,
-      amount: amountInPaise,
+      order_id: rzpOrder.id,
+      amount: Number(rzpOrder.amount || amountInPaise),
       currency: "INR",
-      key_id: RAZORPAY_KEY_ID,
-      receipt: receipt || `rcpt_${Date.now()}`
+      key_id: keyId,
+      mode,
+      receipt: safeReceipt
     });
   } catch (error: any) {
     console.error("Create order error:", error);
-    return res.status(500).json({ error: "Failed to create order", message: error.message });
+    return res.status(500).json({
+      success: false,
+      endpoint: "/api/payment/create-order",
+      errorCode: "CREATE_ORDER_EXCEPTION",
+      error: "Failed to create order",
+      message: error.message
+    });
   }
 });
 
 // 2. Verify Razorpay Payment Signature (Server-Authoritative HMAC-SHA256 + Purchase Unlock)
 app.post("/api/payment/verify", async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, order_data, mockTestUnlock } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, order_data, mockTestUnlock } = req.body || {};
 
     if (!razorpay_order_id || !razorpay_payment_id) {
-      return res.status(400).json({ success: false, message: "Missing required payment parameters" });
+      return res.status(400).json({
+        success: false,
+        endpoint: "/api/payment/verify",
+        errorCode: "MISSING_PARAMETERS",
+        message: "Missing required payment parameters"
+      });
     }
 
+    const isSandboxBypassAllowed = process.env.ALLOW_SANDBOX_PAYMENTS === "true";
     let isValid = false;
-    const isSandboxBypassAllowed =
-      process.env.ALLOW_SANDBOX_PAYMENTS === "true" ||
-      (!RAZORPAY_KEY_SECRET && process.env.NODE_ENV !== "production");
 
-    // Server-side HMAC-SHA256 signature verification
-    if (razorpay_signature && RAZORPAY_KEY_SECRET && razorpay_signature !== "sandbox_verified_signature") {
+    const verifyCreds = getRazorpayCredentials();
+    if (razorpay_signature === "sandbox_verified_signature" && isSandboxBypassAllowed) {
+      isValid = Boolean(razorpay_payment_id && String(razorpay_payment_id).startsWith("pay_"));
+    } else {
+      if (!verifyCreds.keySecret) {
+        return res.status(503).json({
+          success: false,
+          endpoint: "/api/payment/verify",
+          errorCode: "RAZORPAY_NOT_CONFIGURED",
+          message: "Payment verification secret is not configured on this server."
+        });
+      }
+      if (!razorpay_signature) {
+        return res.status(400).json({
+          success: false,
+          endpoint: "/api/payment/verify",
+          errorCode: "MISSING_SIGNATURE",
+          message: "Missing payment signature."
+        });
+      }
       const generated_signature = crypto
-        .createHmac("sha256", RAZORPAY_KEY_SECRET)
+        .createHmac("sha256", verifyCreds.keySecret)
         .update(`${razorpay_order_id}|${razorpay_payment_id}`)
         .digest("hex");
 
       const genBuf = Buffer.from(generated_signature, "hex");
       const sigBuf = Buffer.from(String(razorpay_signature), "hex");
       isValid = genBuf.length === sigBuf.length && crypto.timingSafeEqual(genBuf, sigBuf);
-    } else if (razorpay_signature === "sandbox_verified_signature" && isSandboxBypassAllowed) {
-      isValid = Boolean(razorpay_payment_id && String(razorpay_payment_id).startsWith("pay_"));
     }
 
-    // Call Pipedream verification webhook
-    try {
-      if (PIPEDREAM_WEBHOOK_URL) {
-        await fetch(PIPEDREAM_WEBHOOK_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            event: "payment.verification",
-            razorpay_order_id,
-            razorpay_payment_id,
-            razorpay_signature,
-            is_valid: isValid,
-            order_data: order_data || {},
-            timestamp: new Date().toISOString()
-          })
-        });
-      }
-    } catch (e: any) {
-      console.warn("Pipedream webhook notification error:", e.message);
+    if (verifyCreds.pipedreamWebhookUrl && isSafePublicHttpsUrl(verifyCreds.pipedreamWebhookUrl)) {
+      fetch(verifyCreds.pipedreamWebhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event: "payment.verification",
+          razorpay_order_id,
+          razorpay_payment_id,
+          is_valid: isValid,
+          timestamp: new Date().toISOString()
+        })
+      }).catch(() => {});
     }
 
-    // Persist verified Mock Test / Pass purchase server-side when valid
-    if (isValid && mockTestUnlock && mockTestUnlock.testId && (mockTestUnlock.userEmail || mockTestUnlock.userId)) {
-      try {
-        const db = loadDatabase();
-        if (!Array.isArray(db.mock_purchases)) db.mock_purchases = [];
-        const purchaseRecord = {
+    if (!isValid) {
+      return res.status(400).json({
+        success: false,
+        endpoint: "/api/payment/verify",
+        errorCode: "INVALID_SIGNATURE",
+        message: "Payment verification failed. Invalid HMAC signature."
+      });
+    }
+
+    const db = loadDatabase();
+    if (mockTestUnlock && mockTestUnlock.testId && (mockTestUnlock.userEmail || mockTestUnlock.userId)) {
+      if (!Array.isArray(db.mock_purchases)) db.mock_purchases = [];
+      const buyerEmail = String(mockTestUnlock.userEmail || "").toLowerCase().trim();
+      const exists = db.mock_purchases.some(
+        (p: any) => p.paymentId === razorpay_payment_id || (p.userEmail === buyerEmail && p.testId === mockTestUnlock.testId)
+      );
+      if (!exists) {
+        db.mock_purchases.unshift({
           id: `purch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          userId: mockTestUnlock.userId || mockTestUnlock.userEmail,
-          userEmail: String(mockTestUnlock.userEmail || "").toLowerCase().trim(),
+          userId: mockTestUnlock.userId || buyerEmail,
+          userEmail: buyerEmail,
           testId: mockTestUnlock.testId,
           packageType: mockTestUnlock.packageType || undefined,
           amount: Number(mockTestUnlock.amount || order_data?.amount || 0),
@@ -1526,24 +1656,12 @@ app.post("/api/payment/verify", async (req, res) => {
           orderId: razorpay_order_id,
           verifiedServerSide: true,
           purchasedAt: new Date().toISOString()
-        };
-        const exists = db.mock_purchases.some(
-          (p: any) =>
-            p.paymentId === razorpay_payment_id ||
-            (p.userEmail === purchaseRecord.userEmail && p.testId === purchaseRecord.testId)
-        );
-        if (!exists) {
-          db.mock_purchases.unshift(purchaseRecord);
-          saveDatabase(db);
-          syncToFirebaseRTDB("mock_purchases", db.mock_purchases).catch(() => {});
-        }
-      } catch (pErr: any) {
-        console.warn("Server purchase unlock persistence note:", pErr.message);
+        });
+        saveDatabase(db);
       }
     }
 
-    // Trigger Telegram Notification for verified payment
-    if (isValid && order_data) {
+    if (order_data) {
       sendTelegramOrderNotification({
         id: razorpay_order_id,
         userName: order_data.userEmail || order_data.userName,
@@ -1552,26 +1670,253 @@ app.post("/api/payment/verify", async (req, res) => {
         totalAmount: order_data.amount,
         paymentStatus: "PAID",
         paymentId: razorpay_payment_id
-      }).catch(err => console.warn("Telegram background dispatch:", err.message));
+      }).catch(() => {});
     }
 
-    if (isValid) {
-      return res.json({
-        success: true,
-        message: "Payment verified successfully",
-        paymentId: razorpay_payment_id,
-        orderId: razorpay_order_id
-      });
-    } else {
-      return res.status(400).json({
-        success: false,
-        message: "Payment verification failed. Invalid HMAC signature."
-      });
-    }
+    return res.json({
+      success: true,
+      verified: true,
+      message: "Payment verified successfully",
+      paymentId: razorpay_payment_id,
+      orderId: razorpay_order_id
+    });
   } catch (error: any) {
     console.error("Payment verification error:", error);
     return res.status(500).json({ success: false, message: "Server error verifying payment", error: error.message });
   }
+});
+
+// 2B. Razorpay Webhook Verification
+app.post("/api/payment/webhook", (req, res) => {
+  try {
+    const { webhookSecret } = getRazorpayCredentials();
+    if (!webhookSecret) {
+      return res.status(503).json({ success: false, error: "RAZORPAY_WEBHOOK_SECRET not configured" });
+    }
+    const sig = String(req.headers["x-razorpay-signature"] || "");
+    const raw = typeof (req as any).rawBody === "string" ? (req as any).rawBody : JSON.stringify(req.body || {});
+    const expected = crypto.createHmac("sha256", webhookSecret).update(raw).digest("hex");
+    const a = Buffer.from(expected, "hex");
+    const b = Buffer.from(sig, "hex");
+    if (!sig || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ success: false, error: "Invalid webhook signature" });
+    }
+    return res.json({ success: true, received: true, event: req.body?.event || "" });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2D. Admin Payment Settings (Strictly admin-only; NEVER returns plaintext keySecret)
+app.get("/api/admin/payment-settings", async (req, res) => {
+  if (!isStrictAdminReq(req)) {
+    return res.status(403).json({ success: false, error: "Admin access required." });
+  }
+  const db = loadDatabase();
+  const creds = getRazorpayCredentials(db);
+  let verifiedOk: boolean | null = null;
+  let verifyError: string | null = null;
+
+  if (String(req.query?.verify || "") === "1" && creds.keyId && creds.keySecret && creds.mode !== "unconfigured") {
+    try {
+      const auth = Buffer.from(`${creds.keyId}:${creds.keySecret}`).toString("base64");
+      const checkResp = await fetch("https://api.razorpay.com/v1/orders?count=1", {
+        headers: { Authorization: `Basic ${auth}` }
+      });
+      if (checkResp.ok) {
+        verifiedOk = true;
+      } else {
+        verifiedOk = false;
+        const errData: any = await checkResp.json().catch(() => ({}));
+        verifyError = errData?.error?.description || `HTTP ${checkResp.status}`;
+      }
+    } catch (e: any) {
+      verifiedOk = false;
+      verifyError = e?.message || "Network error checking Razorpay";
+    }
+  }
+
+  return res.json({
+    success: true,
+    keyId: creds.keyId,
+    mode: creds.mode,
+    source: creds.source,
+    hasKeySecret: Boolean(creds.keySecret),
+    keySecretMasked: maskSecret(creds.keySecret),
+    pipedreamWebhookUrl: creds.pipedreamWebhookUrl,
+    webhookConfigured: Boolean(creds.webhookSecret),
+    lastVerifiedAt: creds.lastVerifiedAt,
+    verifiedOk,
+    verifyError
+  });
+});
+
+app.post("/api/admin/payment-settings", async (req, res) => {
+  if (!isStrictAdminReq(req)) {
+    return res.status(403).json({ success: false, error: "Admin access required." });
+  }
+  try {
+    const adminEmail = String(req.headers["x-user-email"] || req.body?.adminEmail || "").trim().toLowerCase();
+    const db = loadDatabase();
+    const existing = db.private_payment_config || {};
+    const newKeyId = cleanEnvSecret(req.body?.keyId);
+    const newKeySecret = cleanEnvSecret(req.body?.keySecret);
+    const newPipedreamUrl = cleanEnvSecret(req.body?.pipedreamWebhookUrl);
+
+    if (newPipedreamUrl && !isSafePublicHttpsUrl(newPipedreamUrl)) {
+      return res.status(400).json({ success: false, error: "Pipedream Webhook URL must be a valid public https:// URL." });
+    }
+    if (newKeyId && !newKeyId.startsWith("rzp_test_") && !newKeyId.startsWith("rzp_live_")) {
+      return res.status(400).json({ success: false, error: "Razorpay Key ID must start with rzp_test_ or rzp_live_." });
+    }
+
+    const effectiveKeyId = newKeyId || existing.keyId || "";
+    const effectiveKeySecret = newKeySecret || existing.keySecret || "";
+    let lastVerifiedAt = existing.lastVerifiedAt || "";
+
+    // Verify with Razorpay API before saving when credentials are supplied/updated
+    if (newKeyId || newKeySecret) {
+      if (!effectiveKeyId || !effectiveKeySecret) {
+        return res.status(400).json({
+          success: false,
+          error: "Please enter both Razorpay Key ID and Razorpay Key Secret to activate payments."
+        });
+      }
+      const auth = Buffer.from(`${effectiveKeyId}:${effectiveKeySecret}`).toString("base64");
+      const verifyResp = await fetch("https://api.razorpay.com/v1/orders?count=1", {
+        headers: { Authorization: `Basic ${auth}` }
+      });
+      if (!verifyResp.ok) {
+        const errData: any = await verifyResp.json().catch(() => ({}));
+        const desc = errData?.error?.description || `HTTP ${verifyResp.status}`;
+        return res.status(verifyResp.status === 401 ? 401 : 400).json({
+          success: false,
+          errorCode: verifyResp.status === 401 ? "RAZORPAY_AUTH_FAILED" : "RAZORPAY_VERIFY_FAILED",
+          errorDescription: `Razorpay rejected these keys (${desc}). Double-check that Key ID and Key Secret match and are active.`
+        });
+      }
+      lastVerifiedAt = new Date().toISOString();
+    }
+
+    db.private_payment_config = {
+      ...existing,
+      ...(effectiveKeyId ? { keyId: effectiveKeyId } : {}),
+      ...(effectiveKeySecret ? { keySecret: effectiveKeySecret } : {}),
+      pipedreamWebhookUrl: newPipedreamUrl,
+      ...(lastVerifiedAt ? { lastVerifiedAt } : {}),
+      updatedBy: adminEmail,
+      updatedAt: new Date().toISOString()
+    };
+    saveDatabase(db);
+
+    const creds = getRazorpayCredentials(db);
+    return res.json({
+      success: true,
+      message: (newKeyId || newKeySecret)
+        ? `Verified & saved! Razorpay ${creds.mode.toUpperCase()} mode is now active on checkout.`
+        : "Pipedream webhook URL saved on server.",
+      keyId: creds.keyId,
+      mode: creds.mode,
+      source: creds.source,
+      hasKeySecret: Boolean(creds.keySecret),
+      keySecretMasked: maskSecret(creds.keySecret),
+      pipedreamWebhookUrl: creds.pipedreamWebhookUrl,
+      webhookConfigured: Boolean(creds.webhookSecret),
+      lastVerifiedAt: creds.lastVerifiedAt
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || "Failed to save payment settings." });
+  }
+});
+
+app.delete("/api/admin/payment-settings", (req, res) => {
+  if (!isStrictAdminReq(req)) {
+    return res.status(403).json({ success: false, error: "Admin access required." });
+  }
+  const db = loadDatabase();
+  delete db.private_payment_config;
+  saveDatabase(db);
+  return res.json({ success: true, message: "Cleared Admin Panel override." });
+});
+
+app.post("/api/admin/payment-settings/test-pipedream", async (req, res) => {
+  if (!isStrictAdminReq(req)) {
+    return res.status(403).json({ success: false, error: "Admin access required." });
+  }
+  const url = cleanEnvSecret(req.body?.pipedreamWebhookUrl);
+  if (!url || !isSafePublicHttpsUrl(url)) {
+    return res.status(400).json({ success: false, error: "Please enter a valid public https:// Pipedream URL." });
+  }
+  try {
+    const pingResp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        event: "admin.test_ping",
+        source: "neetmbbsdoctors_admin",
+        timestamp: new Date().toISOString()
+      })
+    });
+    return res.json({ success: pingResp.ok, status: pingResp.status, error: pingResp.ok ? undefined : `Endpoint returned HTTP ${pingResp.status}` });
+  } catch (err: any) {
+    return res.status(502).json({ success: false, error: err?.message || "Could not reach Pipedream endpoint." });
+  }
+});
+
+app.post("/api/admin/payment-settings/test-order", async (req, res) => {
+  if (!isStrictAdminReq(req)) {
+    return res.status(403).json({ success: false, error: "Admin access required." });
+  }
+  const creds = getRazorpayCredentials();
+  if (!creds.keyId || !creds.keySecret || creds.mode === "unconfigured") {
+    return res.status(503).json({
+      success: false,
+      errorCode: "RAZORPAY_NOT_CONFIGURED",
+      error: "Razorpay Key ID and Key Secret are not configured yet."
+    });
+  }
+  try {
+    const authHeader = `Basic ${Buffer.from(`${creds.keyId}:${creds.keySecret}`).toString("base64")}`;
+    const rzpResp = await fetch("https://api.razorpay.com/v1/orders", {
+      method: "POST",
+      headers: { Authorization: authHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        amount: 100,
+        currency: "INR",
+        receipt: `health_${Date.now()}`.slice(0, 40),
+        notes: { purpose: "admin_health_check_unpaid" }
+      })
+    });
+    const data: any = await rzpResp.json().catch(() => ({}));
+    if (!rzpResp.ok || !data?.id) {
+      return res.status(rzpResp.status === 401 ? 401 : 502).json({
+        success: false,
+        httpStatus: rzpResp.status,
+        errorCode: rzpResp.status === 401 ? "RAZORPAY_AUTH_FAILED" : (data?.error?.code || `HTTP_${rzpResp.status}`),
+        error: data?.error?.description || `Razorpay rejected test order (HTTP ${rzpResp.status}).`,
+        mode: creds.mode,
+        source: creds.source
+      });
+    }
+    return res.json({
+      success: true,
+      orderId: data.id,
+      amountPaise: Number(data.amount || 100),
+      currency: data.currency || "INR",
+      mode: creds.mode,
+      source: creds.source,
+      checkedAt: new Date().toISOString()
+    });
+  } catch (err: any) {
+    return res.status(502).json({ success: false, error: err?.message || "Could not reach Razorpay API." });
+  }
+});
+
+// 2C. Client Payment Failure Diagnostic Logger (no secrets/PII logged)
+app.post("/api/payment/failure", (req, res) => {
+  const { razorpay_order_id, errorCode, errorDescription, step, httpStatus } = req.body || {};
+  console.warn("[PaymentFailure]", { razorpay_order_id, errorCode, errorDescription, step, httpStatus });
+  return res.json({ success: true, logged: true });
 });
 
 // 3A. Cloudflare R2 Raw Binary PDF Direct Upload (Preserves original binary bytes without conversion)
@@ -4322,6 +4667,7 @@ app.get("/api/db/audit", (req, res) => {
         reviews: { total: (db.reviews || []).length },
         supportMessages: { total: (db.support_messages || []).length },
         mockPurchases: { total: (db.mock_purchases || []).length },
+        paymentEvents: { total: (db.payment_records || []).length },
         paidAttempts: { total: 0 },
         freeTrialAttempts: { total: (db.free_trial_attempts || []).length },
         parser2Jobs: { total: Array.isArray((db as any).parser2_jobs) ? (db as any).parser2_jobs.length : 0 }

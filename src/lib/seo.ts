@@ -20,7 +20,7 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
     label: 'Home',
     title: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
     description:
-      'NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.',
+      'NEET MBBS Doctors provides NEET aspirants with online CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice questions, NEET short notes, PDF study materials, books and online preparation resources.',
     path: '/',
     breadcrumbName: 'Home',
     editable: true
@@ -71,18 +71,18 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
     title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
     description:
       'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-    path: '/pdfs',
-    breadcrumbName: 'PDF Materials',
+    path: '/pdf-materials',
+    breadcrumbName: 'PDF Study Materials',
     editable: true
   },
   books: {
     key: 'books',
     label: 'Physical Products & Books',
-    title: 'NEET Books & Study Products – NEET MBBS Doctors',
+    title: 'NEET Books & Physical Products – NEET MBBS Doctors',
     description:
       'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
-    path: '/books',
-    breadcrumbName: 'Physical Books',
+    path: '/products',
+    breadcrumbName: 'Physical Products',
     editable: true
   },
   categories: {
@@ -107,12 +107,12 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
   },
   'neet-full-course': {
     key: 'neet-full-course',
-    label: 'Full Course',
-    title: 'NEET Class 11 & 12 Foundation Course – NEET MBBS Doctors',
+    label: 'Courses',
+    title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
     description:
-      'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation resources designed for medical aspirants.',
-    path: '/course',
-    breadcrumbName: 'Full Course',
+      'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+    path: '/courses',
+    breadcrumbName: 'Courses',
     editable: true
   },
   login: {
@@ -245,7 +245,7 @@ export function applyGscVerificationMeta(rawToken?: string | null) {
 
 function toAbsoluteUrl(url?: string): string {
   const raw = String(url || '').trim();
-  if (!raw) return `${CANONICAL_SITE_ORIGIN}/logo.svg`;
+  if (!raw) return `${CANONICAL_SITE_ORIGIN}/favicon-512x512.png`;
   if (/^https?:\/\//i.test(raw)) return raw;
   return `${CANONICAL_SITE_ORIGIN}${raw.startsWith('/') ? raw : `/${raw}`}`;
 }
@@ -264,18 +264,22 @@ function baseGraph(): any[] {
       '@id': `${CANONICAL_SITE_ORIGIN}/#website`,
       url: `${CANONICAL_SITE_ORIGIN}/`,
       name: 'NEET MBBS Doctors',
+      alternateName: 'neetmbbsdoctors',
       inLanguage: 'en-IN',
       description:
-        'Online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NEET short notes, PDF study materials, and physical study books.'
+        'NEET MBBS Doctors provides NEET aspirants with online CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice questions, NEET short notes, PDF study materials, books and online preparation resources.'
     },
     {
-      '@type': 'EducationalOrganization',
+      '@type': 'Organization',
       '@id': `${CANONICAL_SITE_ORIGIN}/#organization`,
       name: 'NEET MBBS Doctors',
+      alternateName: 'neetmbbsdoctors',
       url: `${CANONICAL_SITE_ORIGIN}/`,
       logo: {
         '@type': 'ImageObject',
-        url: `${CANONICAL_SITE_ORIGIN}/logo.svg`
+        url: `${CANONICAL_SITE_ORIGIN}/favicon-512x512.png`,
+        width: 512,
+        height: 512
       },
       sameAs: [
         'https://t.me/neetmbbsdoctors',

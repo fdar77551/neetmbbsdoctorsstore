@@ -48,7 +48,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const [completedOrder, setCompletedOrder] = useState<Order | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
+  const [paymentDiagnostics, setPaymentDiagnostics] = useState<{
+    endpoint?: string;
+    httpStatus?: number;
+    errorCode?: string;
+    errorDescription?: string;
+    orderId?: string;
+    reason?: string;
+  } | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [razorpayLoaded, setRazorpayLoaded] = useState(false);
+  const [onlineGatewayStatus, setOnlineGatewayStatus] = useState<'checking' | 'ready' | 'unavailable'>('checking');
 
   // Coupon state
   const [couponInput, setCouponInput] = useState('');
@@ -60,6 +70,35 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   // Helper to dispatch Telegram Order Alerts to both Admins automatically (strictly once per order)
   const dispatchedOrdersRef = useRef<Set<string>>(new Set());
+  const isVerifyingPaymentRef = useRef<boolean>(false);
+
+  const reportPaymentFailure = (payload: {
+    endpoint?: string;
+    httpStatus?: number;
+    errorCode?: string;
+    errorDescription?: string;
+    orderId?: string;
+    reason?: string;
+    step?: string;
+  }) => {
+    setPaymentDiagnostics(payload);
+    try {
+      fetch('/api/payment/failure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          razorpay_order_id: payload.orderId || '',
+          amountPaise: Math.round(totalAmount * 100),
+          userEmail: (emailInput || userEmail || '').toLowerCase().trim(),
+          errorCode: payload.errorCode || '',
+          errorDescription: payload.errorDescription || payload.reason || '',
+          step: payload.step || 'checkout',
+          endpoint: payload.endpoint || '',
+          httpStatus: payload.httpStatus || 0
+        })
+      }).catch(() => {});
+    } catch {}
+  };
 
   // Auto-switch payment method to online if cart has only PDFs
   useEffect(() => {
@@ -67,6 +106,28 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       setPaymentMethod('online');
     }
   }, [hasBooks, items]);
+
+  // Verify backend Razorpay configuration honestly before advertising Online Payment as ready
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (!active) return;
+        const ok = Boolean(data?.razorpayConfigured && data?.razorpayMode !== 'unconfigured');
+        setOnlineGatewayStatus(ok ? 'ready' : 'unavailable');
+        if (!ok && hasBooks) {
+          setPaymentMethod('cod');
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setOnlineGatewayStatus('unavailable');
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasBooks]);
 
   // Sync user profile email & name if changed
   useEffect(() => {
@@ -535,7 +596,7 @@ Best wishes for your NEET UG Preparation! 🩺✨`
     }
   };
 
-  // Razorpay Gateway Initiation Flow (Works seamlessly on Netlify & Node backend)
+  // Official Razorpay Standard Checkout Flow (STRICT: never opens modal with fake/missing order_id)
   const handleInitiateRazorpay = async () => {
     if (!validateAddress()) return;
 
@@ -546,86 +607,131 @@ Best wishes for your NEET UG Preparation! 🩺✨`
 
     setIsProcessing(true);
     setErrorMessage('');
+    setPaymentDiagnostics(null);
+    setShowDiagnostics(false);
 
     try {
-      // 1. Attempt to create order on server (if backend running with /api)
-      let razorpayOrderId: string | undefined = undefined;
-      // Live Production Key ID
-      let razorpayKey = 'rzp_live_TS3u0sJ2yf9X6A';
-      let chargedAmount = Math.round(totalAmount * 100);
-
+      // 1. Create an authentic Razorpay order via the secure backend Orders API
+      let createRes: Response;
       try {
-        const createRes = await fetch('/api/payment/create-order', {
+        createRes = await fetch('/api/payment/create-order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
           body: JSON.stringify({
             amount: totalAmount,
             currency: 'INR',
             receipt: `rcpt_${Date.now()}`,
             customer: {
               name: shippingAddress.fullName || userName || 'NEET Aspirant',
-              email: emailInput || userEmail || 'student@neet.com',
-              contact: shippingAddress.phoneNumber || '9876543210'
+              email: (emailInput || userEmail || '').trim(),
+              contact: shippingAddress.phoneNumber || ''
             },
             notes: {
               itemsCount: items.length,
-              productTypes: hasBooks ? 'Physical Books' : 'Digital PDFs'
+              productTypes: hasBooks ? 'Physical Books' : 'Digital PDFs',
+              coupon: appliedCoupon?.code || ''
             }
           })
         });
-
-        const contentType = createRes.headers.get('content-type') || '';
-        if (createRes.ok && contentType.includes('application/json')) {
-          const rawText = await createRes.text();
-          if (rawText.trim().startsWith('{')) {
-            const orderData = JSON.parse(rawText);
-            if (orderData.success) {
-              razorpayOrderId = orderData.order_id;
-              razorpayKey = orderData.key_id || razorpayKey;
-              chargedAmount = orderData.amount || chargedAmount;
-            }
-          }
-        }
-      } catch (serverErr) {
-        console.warn('Backend payment create notice, proceeding with standard client gateway:', serverErr);
+      } catch (netErr: any) {
+        setIsProcessing(false);
+        setErrorMessage('Could not reach the payment server. Please check your internet connection and tap Retry Payment.');
+        reportPaymentFailure({
+          endpoint: '/api/payment/create-order',
+          errorCode: 'NETWORK_ERROR',
+          errorDescription: netErr?.message || 'Network failure creating order',
+          step: 'create_order'
+        });
+        return;
       }
 
-      // 2. Setup Razorpay Options
+      const contentType = createRes.headers.get('content-type') || '';
+      const orderData: any = contentType.includes('application/json')
+        ? await createRes.json().catch(() => ({}))
+        : {};
+
+      if (
+        !createRes.ok ||
+        !orderData?.success ||
+        !orderData?.order_id ||
+        !String(orderData.order_id).startsWith('order_') ||
+        !orderData?.key_id
+      ) {
+        const errCode = orderData?.errorCode || `HTTP_${createRes.status}`;
+        const errDesc = orderData?.errorDescription || orderData?.error || 'Server did not return a valid Razorpay order.';
+        console.warn('[Razorpay Checkout] Order creation rejected:', {
+          endpoint: '/api/payment/create-order',
+          httpStatus: createRes.status,
+          errorCode: errCode,
+          errorDescription: errDesc
+        });
+        setIsProcessing(false);
+        const isConfigIssue = errCode === 'RAZORPAY_NOT_CONFIGURED' || errCode === 'RAZORPAY_AUTH_FAILED' || createRes.status === 401;
+        setErrorMessage(
+          isConfigIssue
+            ? 'Online payment is temporarily unavailable because the gateway credentials need attention. Your cart and address are safely saved — please try again shortly or use Cash on Delivery for physical books.'
+            : 'Unable to start Razorpay checkout right now. Your cart and details are safely saved — please tap Retry Payment.'
+        );
+        reportPaymentFailure({
+          endpoint: orderData?.endpoint || '/api/payment/create-order',
+          httpStatus: createRes.status,
+          errorCode: errCode,
+          errorDescription: errDesc,
+          step: 'create_order'
+        });
+        return;
+      }
+
+      const razorpayOrderId: string = orderData.order_id;
+      const razorpayKey: string = orderData.key_id;
+      const chargedAmount: number = Number(orderData.amount) || Math.round(totalAmount * 100);
+
+      // 2. Setup Official Razorpay Standard Checkout Options
       const options: any = {
         key: razorpayKey,
+        order_id: razorpayOrderId,
         amount: chargedAmount,
-        currency: 'INR',
+        currency: orderData.currency || 'INR',
         name: 'NEET MBBS Doctors Store',
-        description: hasOnlyPdfs 
-          ? 'Digital PDF High-Yield Notes & Formula Cheatsheets' 
+        description: hasOnlyPdfs
+          ? 'Digital PDF High-Yield Notes & Formula Cheatsheets'
           : 'NEET Books & Study Materials Express Delivery',
-        image: 'https://images.unsplash.com/photo-1532012164546-f432f2e3777a?w=120&auto=format&fit=crop&q=80',
+        image: 'https://neetmbbsdoctors.site/logo.svg',
         prefill: {
           name: shippingAddress.fullName || userName || 'NEET Student',
-          email: emailInput || userEmail,
-          contact: shippingAddress.phoneNumber || '9876543210'
+          email: (emailInput || userEmail || '').trim(),
+          contact: shippingAddress.phoneNumber || ''
+        },
+        retry: {
+          enabled: true,
+          max_count: 3
         },
         theme: {
           color: '#2563eb'
         },
         handler: async function (response: any) {
-          await verifyAndFinalizePayment(response, razorpayOrderId || `order_${Date.now()}`);
+          await verifyAndFinalizePayment(response, razorpayOrderId);
         },
         modal: {
           ondismiss: function () {
             setIsProcessing(false);
-            setErrorMessage('Payment window was closed. You can retry anytime.');
+            setErrorMessage('Payment was cancelled before completion. Your cart and details are saved — tap Retry Payment whenever you are ready.');
+            reportPaymentFailure({
+              endpoint: 'razorpay.modal',
+              errorCode: 'USER_DISMISSED',
+              errorDescription: 'Customer closed the payment window.',
+              orderId: razorpayOrderId,
+              step: 'checkout_modal'
+            });
           }
         }
       };
 
-      if (razorpayOrderId) {
-        options.order_id = razorpayOrderId;
-      }
-
-      // Persist pending checkout to localStorage so redirect callbacks / UPI apps can finalize even on page refresh
+      // Persist pending checkout to localStorage so redirect callbacks / UPI apps can recover
       try {
         localStorage.setItem('neetmbbs_pending_checkout', JSON.stringify({
+          razorpayOrderId,
           items: items.map(i => ({
             quantity: i.quantity,
             product: {
@@ -635,21 +741,21 @@ Best wishes for your NEET UG Preparation! 🩺✨`
               type: i.product.type,
               price: i.product.price,
               pdfUrl: i.product.pdfUrl,
-              coverImage: (i.product.coverImage && i.product.coverImage.startsWith('data:image/') && i.product.coverImage.length > 300) 
-                ? '' 
+              coverImage: (i.product.coverImage && i.product.coverImage.startsWith('data:image/') && i.product.coverImage.length > 300)
+                ? ''
                 : i.product.coverImage
             }
           })),
           shippingAddress,
-          emailInput: (emailInput || userEmail || 'aspirant@gmail.com').toLowerCase().trim(),
+          emailInput: (emailInput || userEmail || '').toLowerCase().trim(),
           userName: shippingAddress.fullName || userName || 'NEET Aspirant',
           totalAmount,
           hasBooks,
           timestamp: Date.now()
         }));
-      } catch (saveErr) {}
+      } catch {}
 
-      // 3. Ensure Razorpay is loaded, then open Razorpay Modal safely
+      // 3. Ensure Razorpay script is loaded, then open checkout modal
       let rzpReady = typeof (window as any).Razorpay !== 'undefined';
       if (!rzpReady) {
         rzpReady = await ensureRazorpayLoaded();
@@ -661,29 +767,58 @@ Best wishes for your NEET UG Preparation! 🩺✨`
 
           rzp.on('payment.failed', function (response: any) {
             setIsProcessing(false);
-            const failReason = response?.error?.description || response?.error?.reason || 'Payment failed';
-            setErrorMessage(`Payment Failed: ${failReason}`);
+            const errObj = response?.error || {};
+            const failCode = errObj.code || 'PAYMENT_FAILED';
+            const failDesc = errObj.description || errObj.reason || 'Payment failed at gateway.';
+            setErrorMessage(`Payment could not be completed (${failDesc}). Your cart is saved — please tap Retry Payment.`);
+            reportPaymentFailure({
+              endpoint: 'razorpay.payment.failed',
+              errorCode: failCode,
+              errorDescription: failDesc,
+              orderId: errObj?.metadata?.order_id || razorpayOrderId,
+              reason: errObj.reason || '',
+              step: errObj.step || 'payment'
+            });
           });
 
           rzp.open();
 
-          // Reset processing spinner after 3.5 seconds
           setTimeout(() => {
             setIsProcessing(false);
           }, 3500);
         } catch (openErr: any) {
           console.warn('Razorpay open exception:', openErr);
           setIsProcessing(false);
-          setErrorMessage('Payment popup was restricted in this browser window. Please use the Instant Sandbox Payment below.');
+          setErrorMessage('The payment window was blocked by your browser. Please allow popups and tap Retry Payment.');
+          reportPaymentFailure({
+            endpoint: 'razorpay.open',
+            errorCode: 'MODAL_OPEN_ERROR',
+            errorDescription: openErr?.message || 'Unable to open Razorpay modal',
+            orderId: razorpayOrderId,
+            step: 'open_modal'
+          });
         }
       } else {
         setIsProcessing(false);
-        setErrorMessage('Unable to connect to Razorpay payment gateway. Please check your internet connection or try Instant Sandbox Payment below.');
+        setErrorMessage('Unable to load Razorpay payment script. Please check your internet connection and tap Retry Payment.');
+        reportPaymentFailure({
+          endpoint: 'https://checkout.razorpay.com/v1/checkout.js',
+          errorCode: 'SCRIPT_LOAD_FAILED',
+          errorDescription: 'Razorpay checkout.js failed to load.',
+          orderId: razorpayOrderId,
+          step: 'load_script'
+        });
       }
     } catch (err: any) {
       console.error('Payment error:', err);
       setIsProcessing(false);
-      setErrorMessage(err.message || 'Payment connection error. Please try again.');
+      setErrorMessage('Unexpected payment error. Your cart is saved — please tap Retry Payment.');
+      reportPaymentFailure({
+        endpoint: '/api/payment/create-order',
+        errorCode: 'CLIENT_EXCEPTION',
+        errorDescription: err?.message || 'Unexpected checkout error',
+        step: 'checkout'
+      });
     }
   };
 
@@ -715,14 +850,28 @@ Best wishes for your NEET UG Preparation! 🩺✨`
   };
 
   const verifyAndFinalizePayment = async (razorpayResponse: any, orderId: string) => {
-    try {
-      // Clear pending checkout on successful callback
-      try {
-        localStorage.removeItem('neetmbbs_pending_checkout');
-      } catch (e) {}
+    if (isVerifyingPaymentRef.current) return;
+    isVerifyingPaymentRef.current = true;
+    setIsProcessing(true);
 
-      // Server Verification + Authoritative Mock Test Unlock persistence
+    try {
+      // Server Verification + Authoritative Order & Mock Test Unlock persistence in Cloudflare D1
       const resolvedBuyerEmail = (emailInput || userEmail || 'aspirant@gmail.com').toLowerCase().trim();
+      const generatedOrderId = generateNextOrderId();
+      const invoiceNumber = generateNextInvoiceNumber();
+      const preparedItems = items.map(i => ({
+        productId: i.product.id,
+        title: i.product.title,
+        author: i.product.author,
+        type: i.product.type,
+        price: i.product.price,
+        quantity: i.quantity,
+        coverImage: (i.product.coverImage && i.product.coverImage.startsWith('data:image/') && i.product.coverImage.length > 300)
+          ? ''
+          : i.product.coverImage,
+        pdfUrl: i.product.pdfUrl
+      }));
+
       const mockTestItem = items.find(
         i =>
           (i.product as any)?.category === 'Mock Test' ||
@@ -733,19 +882,24 @@ Best wishes for your NEET UG Preparation! 🩺✨`
       const verifyRes = await fetch('/api/payment/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
         body: JSON.stringify({
           razorpay_order_id: razorpayResponse.razorpay_order_id || orderId,
           razorpay_payment_id: razorpayResponse.razorpay_payment_id,
           razorpay_signature: razorpayResponse.razorpay_signature,
           order_data: {
+            id: generatedOrderId,
+            invoiceNumber,
             amount: totalAmount,
+            totalAmount,
+            subtotal: rawSubtotal,
+            shippingCost: totalShipping,
+            discountAmount: effectiveDiscount,
+            userId: userEmail || resolvedBuyerEmail,
             userEmail: resolvedBuyerEmail,
-            items: items.map(i => ({
-              productId: i.product.id,
-              title: i.product.title,
-              quantity: i.quantity,
-              price: i.product.price
-            }))
+            userName: shippingAddress.fullName || userName || 'NEET Aspirant',
+            shippingAddress: hasBooks ? shippingAddress : undefined,
+            items: preparedItems
           },
           mockTestUnlock: mockTestItem
             ? {
@@ -763,20 +917,29 @@ Best wishes for your NEET UG Preparation! 🩺✨`
       });
 
       const verifyCt = verifyRes.headers.get('content-type') || '';
-      if (verifyCt.includes('application/json')) {
-        const verifyData = await verifyRes.json();
-        if (!verifyRes.ok || !verifyData.success) {
-          throw new Error(verifyData.message || verifyData.error || `Payment verification rejected (HTTP ${verifyRes.status})`);
-        }
-      } else if (!verifyRes.ok) {
-        throw new Error(`Payment verification failed (HTTP ${verifyRes.status}).`);
+      const verifyData: any = verifyCt.includes('application/json')
+        ? await verifyRes.json().catch(() => ({}))
+        : {};
+      if (!verifyRes.ok || !verifyData?.success) {
+        reportPaymentFailure({
+          endpoint: '/api/payment/verify',
+          httpStatus: verifyRes.status,
+          errorCode: verifyData?.errorCode || `HTTP_${verifyRes.status}`,
+          errorDescription: verifyData?.message || verifyData?.error || 'Signature verification rejected.',
+          orderId: razorpayResponse.razorpay_order_id || orderId,
+          step: 'verify_signature'
+        });
+        throw new Error(verifyData?.message || verifyData?.error || `Payment verification rejected (HTTP ${verifyRes.status})`);
       }
 
-      // Verified! Create local persistent Order record
-      const generatedOrderId = generateNextOrderId();
-      const invoiceNumber = generateNextInvoiceNumber();
+      // Verified! Clear pending checkout only AFTER server-side confirmation
+      try {
+        localStorage.removeItem('neetmbbs_pending_checkout');
+      } catch {}
+
+      const finalOrderId = verifyData?.storeOrderId || generatedOrderId;
       const newOrder: Order = {
-        id: generatedOrderId,
+        id: finalOrderId,
         userId: userEmail || 'user-aspirant',
         userEmail: (emailInput || userEmail || 'aspirant@gmail.com').toLowerCase().trim(),
         userName: shippingAddress.fullName || userName || 'NEET Aspirant',
@@ -868,12 +1031,14 @@ Best wishes for your NEET UG Preparation! 🩺✨`
       } catch (e) {}
 
       setIsProcessing(false);
+      isVerifyingPaymentRef.current = false;
       setCompletedOrder(newOrder);
       onOrderSuccess(newOrder);
     } catch (err: any) {
       console.error('Payment verification failed:', err);
       setIsProcessing(false);
-      setErrorMessage(`Payment verification error: ${err.message}`);
+      isVerifyingPaymentRef.current = false;
+      setErrorMessage(`Payment verification error: ${err.message}. Please keep your payment reference and tap Retry Payment or contact support.`);
     }
   };
 
@@ -1154,14 +1319,48 @@ Best wishes for your NEET UG Preparation! 🩺✨`
             )}
           </div>
 
-          {/* Error Message Notification Card */}
+          {/* Error Message Notification Card with Retry Payment + Technical Diagnostics */}
           {errorMessage && (
-            <div className="bg-red-50 border border-red-200 text-red-700 text-xs p-3.5 rounded-2xl flex items-start gap-2.5 animate-in fade-in">
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-              <div className="flex-1 space-y-1">
-                <span className="font-bold block">Payment Notice:</span>
-                <span className="text-[11px] block leading-relaxed">{errorMessage}</span>
+            <div className="bg-red-50 border border-red-200 text-red-800 text-xs p-3.5 rounded-2xl space-y-2.5 animate-in fade-in">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <div className="flex-1 space-y-1">
+                  <span className="font-bold block">Payment Notice</span>
+                  <span className="text-[11px] block leading-relaxed">{errorMessage}</span>
+                </div>
               </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                {paymentMethod === 'online' && (
+                  <button
+                    type="button"
+                    onClick={handleInitiateRazorpay}
+                    disabled={isProcessing}
+                    className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold text-[11px] transition cursor-pointer disabled:opacity-60"
+                  >
+                    Retry Payment
+                  </button>
+                )}
+                {paymentDiagnostics && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDiagnostics(v => !v)}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-red-100 text-red-700 border border-red-200 font-semibold text-[11px] transition cursor-pointer"
+                  >
+                    {showDiagnostics ? 'Hide details' : 'View technical details'}
+                  </button>
+                )}
+              </div>
+
+              {showDiagnostics && paymentDiagnostics && (
+                <div className="bg-white/90 border border-red-200 rounded-xl p-2.5 text-[10px] font-mono text-slate-700 space-y-0.5 break-all">
+                  {paymentDiagnostics.endpoint && <div>Endpoint: {paymentDiagnostics.endpoint}</div>}
+                  {paymentDiagnostics.httpStatus ? <div>HTTP Status: {paymentDiagnostics.httpStatus}</div> : null}
+                  {paymentDiagnostics.errorCode && <div>Code: {paymentDiagnostics.errorCode}</div>}
+                  {paymentDiagnostics.orderId && <div>Order ID: {paymentDiagnostics.orderId}</div>}
+                  {paymentDiagnostics.errorDescription && <div>Detail: {paymentDiagnostics.errorDescription}</div>}
+                </div>
+              )}
             </div>
           )}
 
@@ -1396,6 +1595,11 @@ Best wishes for your NEET UG Preparation! 🩺✨`
                   <p className="text-[10px] text-slate-500 leading-tight">
                     Instant automated order confirmation via UPI (Google Pay, PhonePe, Paytm), Debit/Credit Cards & NetBanking.
                   </p>
+                  {onlineGatewayStatus === 'unavailable' && (
+                    <p className="text-[10px] text-amber-700 font-bold leading-tight pt-0.5">
+                      Online payment is currently unavailable while gateway setup finishes.{hasBooks ? ' Please select Cash on Delivery below.' : ''}
+                    </p>
+                  )}
                 </div>
               </label>
 

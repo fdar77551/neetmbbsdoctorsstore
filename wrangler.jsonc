@@ -25,10 +25,13 @@
   ],
   "vars": {
     "ADMIN_EMAIL": "fdar77551@gmail.com,shahzaibhusain6@gmail.com",
+    "RAZORPAY_KEY_ID": "rzp_live_TS3u0sJ2yf9X6A",
     "TELEGRAM_CHAT_ID": "7004282468",
     "TELEGRAM_CHAT_ID_2": "1318240288"
-    // Do NOT put TELEGRAM_BOT_TOKEN here in plaintext.
-    // Set it as an encrypted Worker secret instead:
+    // Do NOT put RAZORPAY_KEY_SECRET, RAZORPAY_WEBHOOK_SECRET, or TELEGRAM_BOT_TOKEN
+    // in plaintext here. Store them as encrypted Cloudflare Worker secrets instead:
+    //   npx wrangler secret put RAZORPAY_KEY_SECRET
+    //   npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
     //   npx wrangler secret put TELEGRAM_BOT_TOKEN
     // Existing Cloudflare Worker secrets are preserved on `npx wrangler deploy`.
   }

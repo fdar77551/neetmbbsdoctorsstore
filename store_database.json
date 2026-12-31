@@ -241,8 +241,8 @@
       "displayName": "Faisal Fayaz",
       "role": "admin",
       "createdAt": "2026-08-23T11:53:38.611Z",
-      "totalOrders": 4,
-      "totalSpent": 302,
+      "totalOrders": 5,
+      "totalSpent": 303,
       "neetPasses": [
         {
           "active": true,
@@ -974,6 +974,45 @@
       "userEmail": "h33434214@gmail.com",
       "userId": "h33434214@gmail.com",
       "userName": "Shahzaib"
+    },
+    {
+      "discountAmount": 0,
+      "estimatedDelivery": "2027-01-02",
+      "id": "NMD-20261229-0001",
+      "invoiceNumber": "INV-20261229-0001",
+      "items": [
+        {
+          "author": "Free",
+          "coverImage": "https://images.unsplash.com/photo-1576091160399-112ba8d25d1d?auto=format&fit=crop&q=80&w=600",
+          "pdfUrl": "",
+          "price": 1,
+          "productId": "book-1792077435021",
+          "quantity": 1,
+          "title": "D1 check ",
+          "type": "book"
+        }
+      ],
+      "orderDate": "2026-12-29T09:39:08.144Z",
+      "paymentId": "COD_1798537148144",
+      "paymentStatus": "cod",
+      "razorpayOrderId": "N/A (Cash on Delivery)",
+      "shippingAddress": {
+        "addressLine1": "Dogripora Bijbehara DIST Pulwama",
+        "addressLine2": "Near Jamia Masjid Dogripora pulwama",
+        "district": "Ananthnag",
+        "fullName": "Faisal Fayaz",
+        "landmark": "Near guatfc",
+        "phoneNumber": "6005894110",
+        "pincode": "192124",
+        "state": "Jammu and Kashmir"
+      },
+      "shippingCost": 0,
+      "status": "accepted",
+      "subtotal": 1,
+      "totalAmount": 1,
+      "userEmail": "fdar77551@gmail.com",
+      "userId": "fdar77551@gmail.com",
+      "userName": "Faisal Fayaz"
     }
   ],
   "banners": [
@@ -1068,8 +1107,16 @@
       "storageMode": "proxy"
     },
     "storeConfig": {
+      "companyLegalName": "NEET MBBS DOCTORS PRIVATE LIMITED",
+      "gstin": "01AABCN9876Q1Z5",
+      "hardcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580271269-1000084603.png",
+      "hideCoursesSection": true,
+      "hideDigitalPassSection": true,
+      "instagramUrl": "https://www.instagram.com/neetmbbsdoctors",
+      "pdfSimpleLayout": true,
+      "softcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580275402-1000084604.png",
+      "storeAddress": "Bareilly , Uttar Pradesh , India ",
       "storeName": "NEET MBBS DOCTORS",
-      "tagline": "Most Trusted Platform for NEET Preparation",
       "supportEmails": [
         "neetmbbsdoctors.help@gmail.com",
         "business.neetmbbsdoctors@gmail.com"
@@ -1078,22 +1125,14 @@
         "+916397462104",
         "+91 6397462104"
       ],
-      "whatsappNumber": "+917302209808",
-      "whatsappUrl": "https://wa.me/917302209808",
-      "telegramUsername": "https://t.me/ncertifyneetonline",
+      "tagline": "Most Trusted Platform for NEET Preparation",
       "telegramLink": "",
       "telegramUrl": "",
-      "instagramUrl": "https://www.instagram.com/neetmbbsdoctors",
-      "youtubeUrl": "https://youtube.com/@neetmbbsdoctors",
-      "hardcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580271269-1000084603.png",
-      "softcopyCardImage": "https://pub-fe249f0325e741c9bb12b22f8850f331.r2.dev/format_cards/1787580275402-1000084604.png",
+      "telegramUsername": "https://t.me/ncertifyneetonline",
       "websiteUrl": "https://neetmbbsdoctorsstore.netlify.app/",
-      "companyLegalName": "NEET MBBS DOCTORS PRIVATE LIMITED",
-      "gstin": "01AABCN9876Q1Z5",
-      "storeAddress": "Bareilly , Uttar Pradesh , India ",
-      "hideDigitalPassSection": true,
-      "pdfSimpleLayout": true,
-      "hideCoursesSection": true
+      "whatsappNumber": "+917302209808",
+      "whatsappUrl": "https://wa.me/917302209808",
+      "youtubeUrl": "https://youtube.com/@neetmbbsdoctors"
     }
   },
   "full_course_config": {
@@ -42408,7 +42447,7 @@
       "slug": "chapter_wise",
       "name": "Chapter Wise Tests",
       "description": "Deep-dive topic by topic across NCERT Physics, Chemistry & Biology chapters",
-      "bannerImageUrl": "/src/assets/images/category_chapter_wise_1794238280926.jpg",
+      "bannerImageUrl": "/api/r2/file/test-categories/1798537096657-1000032944.jpg",
       "themePreset": "blue",
       "displayOrder": 1,
       "isVisible": true,
@@ -42421,7 +42460,7 @@
       ],
       "ctaText": "Explore Chapters",
       "createdAt": "2026-01-01T00:00:00.000Z",
-      "updatedAt": "2026-01-01T00:00:00.000Z"
+      "updatedAt": "2026-12-29T12:11:54.703Z"
     },
     {
       "id": "full_subject",

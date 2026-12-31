@@ -1,24 +1,34 @@
 # Robots.txt for NEET MBBS Doctors (https://neetmbbsdoctors.site)
-# Allow public pages and rendering assets; block private, admin, account, and internal API routes.
+# Allow public pages, favicons, brand assets, and rendering resources; block private/admin/API routes.
 
 User-agent: *
 Allow: /
 Allow: /mock-tests
+Allow: /pdf-materials
 Allow: /pdfs
 Allow: /softcopy-pdf
 Allow: /notes
+Allow: /products
 Allow: /books
+Allow: /courses
+Allow: /course
 Allow: /categories
 Allow: /neet-pass
-Allow: /course
+Allow: /login
 Allow: /assets/
+Allow: /favicon.ico
 Allow: /favicon.svg
+Allow: /favicon-32x32.png
+Allow: /favicon-48x48.png
+Allow: /favicon-192x192.png
+Allow: /favicon-512x512.png
+Allow: /apple-touch-icon.png
+Allow: /site.webmanifest
 Allow: /logo.svg
 Allow: /api/r2/file/
 
 Disallow: /admin
 Disallow: /admin/
-Disallow: /login
 Disallow: /signup
 Disallow: /account
 Disallow: /profile
@@ -30,6 +40,8 @@ Disallow: /checkout
 Disallow: /mock-tests/cbt
 Disallow: /mock-tests/result
 Disallow: /api/db/
+Disallow: /api/admin/
+Disallow: /api/payment/
 Disallow: /api/free-trial/authorize
 Disallow: /api/free-trial/attempts
 Disallow: /api/parser2/
