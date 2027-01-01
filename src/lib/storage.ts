@@ -61,6 +61,7 @@ export function markOrderDeleted(orderId: string): void {
 export function isProductPubliclyVisible(p: Partial<Product> | null | undefined): boolean {
   if (!p || !p.id) return false;
   if (p.isDeleted === true) return false;
+  if (p.isHidden === true) return false;
   if (p.isActive === false) return false;
   if (p.isPublished === false) return false;
   const status = String(p.status || '').toLowerCase().trim();
@@ -766,21 +767,20 @@ export async function syncAllToFirebaseRTDB(): Promise<boolean> {
       if (key) usrMap[key] = u;
     });
 
+    // Products are strictly managed in Cloudflare D1 — never push products to Firebase RTDB.
     await Promise.all([
-      syncToFirebaseRTDBRest('products', prodMap),
       syncToFirebaseRTDBRest('banners', banMap),
       syncToFirebaseRTDBRest('orders', ordMap),
       syncToFirebaseRTDBRest('users', usrMap),
       syncToFirebaseRTDBRest('config/r2_public_domain', getR2PublicDomain())
     ]);
 
-    // Also push to Cloudflare D1 Database as a secondary persistent backup
+    // Also push non-product records to Cloudflare D1 Database as backup
     if (typeof fetch !== 'undefined') {
       fetch('/api/d1/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          products: prods,
           banners: bans,
           orders: ords,
           users: usrs
@@ -804,27 +804,8 @@ export function initRealtimeFirebaseSync(): void {
 
   try {
     if (rtdb) {
-      // 1. Live Products Listener from Firebase Realtime Database
-      // Used strictly as a realtime trigger when authoritative API is active (never overwrites D1 with stale RTDB data)
-      const productsRef = ref(rtdb, 'products');
-      onValue(productsRef, (snapshot) => {
-        if (authoritativeProductApiAvailable) {
-          refreshProductsFromDatabase('all').catch(() => {});
-          return;
-        }
-        const val = snapshot.val();
-        if (val === null || val === undefined) {
-          safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify([]));
-          window.dispatchEvent(new Event('neetmbbs_products_updated'));
-          return;
-        }
-        const deletedProds = getDeletedProductIds();
-        const prodList: Product[] = (Array.isArray(val) ? val.filter(Boolean) : Object.values(val))
-          .filter(p => p && p.id && !deletedProds.has(p.id));
-        const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
-        safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
-        window.dispatchEvent(new Event('neetmbbs_products_updated'));
-      }, (err) => console.warn('Firebase RTDB products listener notice:', err));
+      // Products are strictly authoritative in Cloudflare D1 — NEVER overwrite localStorage from Firebase RTDB.
+      // (Legacy Firebase RTDB products listener intentionally removed to prevent ghost product resurrection.)
 
       // 2. Live Orders Listener from Firebase Realtime Database
       const ordersRef = ref(rtdb, 'orders');
@@ -1327,29 +1308,16 @@ export async function refreshProductsFromDatabase(
     console.warn('[Products Sync] Network error reaching /api/db/products:', networkErr?.message);
   }
 
-  // Fallback for pure static hosting where /api/db/products returns HTML SPA or is unreachable
-  const remoteProducts = await fetchFromFirebaseRTDBRest('products');
-  if (remoteProducts === null) {
-    const existing = getStoredProducts();
-    return {
-      success: true,
-      products: existing,
-      totalCount: existing.length,
-      publicCount: existing.filter(isProductPubliclyVisible).length,
-      source: 'local_cache'
-    };
-  }
-  const prodList: Product[] = (Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts))
-    .filter((p: any) => p && p.id);
-  const cleanProds = sortProductsNewestFirst(deduplicateById<Product>(prodList).map(sanitizeProductForStorage));
-  safeSetLocalStorage(PRODUCTS_KEY, JSON.stringify(cleanProds));
-  window.dispatchEvent(new Event('neetmbbs_products_updated'));
+  // Cloudflare D1 (/api/db/products) is the SOLE source of truth for products.
+  // Never fall back to legacy Firebase RTDB — doing so resurrects deleted products.
+  const existing = getStoredProducts();
   return {
-    success: true,
-    products: cleanProds,
-    totalCount: cleanProds.length,
-    publicCount: cleanProds.filter(isProductPubliclyVisible).length,
-    source: 'firebase_rtdb_fallback'
+    success: false,
+    products: existing,
+    totalCount: existing.length,
+    publicCount: existing.filter(isProductPubliclyVisible).length,
+    source: 'local_cache',
+    error: 'Unable to reach Cloudflare D1 products API. Showing cached list.'
   };
 }
 

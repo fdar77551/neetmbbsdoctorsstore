@@ -181,6 +181,8 @@ export interface Parser2Job {
   batchOrder?: number;
   batchTotal?: number;
   batchCreatedAt?: string;
+  isHidden?: boolean;
+  visibility?: 'public' | 'hidden';
   lastActivityAt?: string;
   createdAt: string;
   updatedAt: string;

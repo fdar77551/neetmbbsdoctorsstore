@@ -483,13 +483,53 @@ async function putRtdbJson(_path: string, _data: any): Promise<boolean> {
 }
 
 async function deleteRtdbJson(_path: string): Promise<boolean> {
-  // Legacy Firebase RTDB writes/deletes disabled; Cloudflare D1 is authoritative.
+  // Legacy Firebase RTDB writes disabled; Cloudflare D1 is authoritative.
+  // Use deleteProductFromFirebaseRtdb() strictly during explicit product deletion cleanup.
   return false;
+}
+
+/**
+ * Removes a deleted product from legacy Firebase RTDB whether it was stored
+ * under products/<productId> or inside a legacy numeric array (products/0, products/1, ...).
+ */
+async function deleteProductFromFirebaseRtdb(productId: string): Promise<boolean> {
+  const cleanId = String(productId || '').trim();
+  if (!cleanId) return false;
+  let removed = false;
+  try {
+    const directRes = await fetch(`${FIREBASE_RTDB_BASE}/products/${encodeURIComponent(cleanId)}.json`, {
+      method: 'DELETE',
+      headers: { 'User-Agent': 'Cloudflare-Worker-Sync' }
+    });
+    if (directRes.ok) removed = true;
+  } catch {}
+  try {
+    const snapshot = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/products.json`);
+    if (snapshot && typeof snapshot === 'object') {
+      const entries = Array.isArray(snapshot)
+        ? snapshot.map((v, i) => [String(i), v] as const)
+        : Object.entries(snapshot);
+      const matchingKeys = entries
+        .filter(([key, val]: readonly [string, any]) => key === cleanId || (val && String(val.id || '').trim() === cleanId))
+        .map(([key]) => key);
+      await Promise.allSettled(
+        matchingKeys.map(key =>
+          fetch(`${FIREBASE_RTDB_BASE}/products/${encodeURIComponent(key)}.json`, {
+            method: 'DELETE',
+            headers: { 'User-Agent': 'Cloudflare-Worker-Sync' }
+          })
+        )
+      );
+      if (matchingKeys.length > 0) removed = true;
+    }
+  } catch {}
+  return removed;
 }
 
 function isProductPubliclyVisible(p: any): boolean {
   if (!p || !p.id) return false;
   if (p.isDeleted === true) return false;
+  if (p.isHidden === true) return false;
   if (p.isActive === false) return false;
   if (p.isPublished === false) return false;
   const status = String(p.status || '').toLowerCase().trim();
@@ -806,7 +846,16 @@ async function purgeWorkerProductCache(requestUrl: URL): Promise<void> {
 }
 
 async function upsertProductInD1(db: D1Database, product: any, now: string): Promise<void> {
-  const cols = await getTableCols(db, 'products');
+  let cols = await getTableCols(db, 'products');
+  if (!cols.has('data') || !cols.has('updated_at')) {
+    if (!cols.has('data')) {
+      await db.prepare(`ALTER TABLE products ADD COLUMN data TEXT`).run().catch(() => {});
+    }
+    if (!cols.has('updated_at')) {
+      await db.prepare(`ALTER TABLE products ADD COLUMN updated_at TEXT`).run().catch(() => {});
+    }
+    cols = await getTableCols(db, 'products');
+  }
   const fullJson = JSON.stringify({ ...product, updatedAt: product.updatedAt || now });
   const safeCover = typeof product.coverImage === 'string' && !product.coverImage.startsWith('data:') ? product.coverImage : '';
   const safePdf = typeof product.pdfUrl === 'string' && !product.pdfUrl.startsWith('data:') ? product.pdfUrl : '';
@@ -896,36 +945,15 @@ async function upsertProductInD1(db: D1Database, product: any, now: string): Pro
     .run();
 }
 
-async function getAllProductsFromD1(db: D1Database, allowOneTimeBootstrap = true): Promise<any[]> {
+async function getAllProductsFromD1(db: D1Database, _allowOneTimeBootstrap = false): Promise<any[]> {
   const { results } = await db.prepare(`SELECT * FROM products`).all();
-  let products = (results || []).map(parseD1ProductRow).filter(Boolean);
+  const products = (results || []).map(parseD1ProductRow).filter(Boolean);
 
-  if (products.length > 0) {
-    // Ensure one-time initialization flag is set once D1 has authoritative rows
-    const initialized = await getStoreConfigJson(db, 'products_d1_initialized');
-    if (initialized !== true) {
-      await setStoreConfigJson(db, 'products_d1_initialized', true).catch(() => {});
-    }
-  } else if (allowOneTimeBootstrap) {
-    const initialized = await getStoreConfigJson(db, 'products_d1_initialized');
-    if (initialized !== true) {
-      // ONE-TIME migration from legacy RTDB only before D1 has ever been initialized.
-      // Once initialized (or after any product write/delete), D1 returning 0 rows means 0 products.
-      const rtdb = await fetchJsonSafe(`${FIREBASE_RTDB_BASE}/products.json`);
-      const deletedIds = await getDeletedProductIdsFromD1(db);
-      if (rtdb && (Array.isArray(rtdb) || typeof rtdb === 'object')) {
-        const list = (Array.isArray(rtdb) ? rtdb : Object.values(rtdb)).filter(
-          (p: any) => p && p.id && !deletedIds.has(String(p.id).trim())
-        );
-        const now = new Date().toISOString();
-        for (const p of list) {
-          await upsertProductInD1(db, p, now).catch(() => {});
-        }
-        const recheck = await db.prepare(`SELECT * FROM products`).all();
-        products = (recheck.results || []).map(parseD1ProductRow).filter(Boolean);
-      }
-      await setStoreConfigJson(db, 'products_d1_initialized', true).catch(() => {});
-    }
+  // Cloudflare D1 is the SOLE authoritative database for products.
+  // Never re-seed or resurrect deleted products from legacy Firebase RTDB.
+  const initialized = await getStoreConfigJson(db, 'products_d1_initialized');
+  if (initialized !== true) {
+    await setStoreConfigJson(db, 'products_d1_initialized', true).catch(() => {});
   }
 
   // Sort newest first deterministically
@@ -1407,8 +1435,8 @@ interface SeoWorkerConfig {
 }
 const DEFAULT_SEO_WORKER_CONFIG: SeoWorkerConfig = {
   gscVerificationCode: '',
-  defaultTitle: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
-  defaultDescription: 'NEET MBBS Doctors provides NEET aspirants with online CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice questions, NEET short notes, PDF study materials, books and online preparation resources.',
+  defaultTitle: 'NEET MBBS Doctors – Online NEET Preparation & Mock Tests',
+  defaultDescription: 'NEET MBBS Doctors offers online NEET CBT mock tests, chapter-wise, subject-wise and full syllabus tests, NEET online courses, NCERT PDF notes, study materials and books.',
   defaultOgImage: `${CANONICAL_ORIGIN}/favicon-512x512.png`,
   pages: {}
 };
@@ -1486,6 +1514,7 @@ function buildRobotsTxt(): string {
 User-agent: *
 Allow: /
 Allow: /mock-tests
+Allow: /study-materials
 Allow: /pdf-materials
 Allow: /pdfs
 Allow: /softcopy-pdf
@@ -1494,12 +1523,17 @@ Allow: /products
 Allow: /books
 Allow: /courses
 Allow: /course
+Allow: /notifications
+Allow: /updates
+Allow: /about
+Allow: /contact
 Allow: /categories
 Allow: /neet-pass
 Allow: /login
 Allow: /assets/
 Allow: /favicon.ico
 Allow: /favicon.svg
+Allow: /favicon-16x16.png
 Allow: /favicon-32x32.png
 Allow: /favicon-48x48.png
 Allow: /favicon-192x192.png
@@ -1556,17 +1590,19 @@ async function buildDynamicSitemapXml(db: D1Database): Promise<string> {
     entries.push({ loc, lastmod: parsedDate, changefreq, priority });
   };
 
-  // Core canonical public routes (respecting Admin indexing controls)
+  // Core canonical public routes (exclude /admin, /checkout, /cart, private user pages)
   addEntry('/', today, 'daily', '1.0');
   if (isPageIndexable('mock-tests')) addEntry('/mock-tests', today, 'daily', '0.95');
-  if (isPageIndexable('pdf-materials')) addEntry('/pdf-materials', today, 'daily', '0.92');
-  if (isPageIndexable('books')) addEntry('/products', today, 'daily', '0.92');
-  if (isPageIndexable('neet-full-course')) addEntry('/courses', today, 'weekly', '0.9');
-  if (isPageIndexable('chapter-wise-tests')) addEntry('/mock-tests?category=chapter_wise', today, 'daily', '0.88');
-  if (isPageIndexable('full-subject-tests')) addEntry('/mock-tests?category=full_subject', today, 'weekly', '0.84');
-  if (isPageIndexable('full-syllabus-tests')) addEntry('/mock-tests?category=full_syllabus', today, 'daily', '0.88');
-  if (isPageIndexable('categories')) addEntry('/categories', today, 'weekly', '0.82');
-  if (isPageIndexable('neet-pass')) addEntry('/neet-pass', today, 'weekly', '0.8');
+  if (isPageIndexable('neet-full-course')) addEntry('/courses', today, 'weekly', '0.92');
+  if (isPageIndexable('pdf-materials')) addEntry('/study-materials', today, 'daily', '0.92');
+  if (isPageIndexable('books')) addEntry('/products', today, 'daily', '0.9');
+  addEntry('/login', today, 'monthly', '0.85');
+  if (isPageIndexable('about')) addEntry('/about', today, 'monthly', '0.85');
+  if (isPageIndexable('contact')) addEntry('/contact', today, 'monthly', '0.8');
+  if (isPageIndexable('notifications')) addEntry('/notifications', today, 'daily', '0.8');
+  if (isPageIndexable('updates')) addEntry('/updates', today, 'daily', '0.8');
+  if (isPageIndexable('categories')) addEntry('/categories', today, 'weekly', '0.75');
+  if (isPageIndexable('neet-pass')) addEntry('/neet-pass', today, 'weekly', '0.75');
 
   try {
     const [products, tests, categories] = await Promise.all([
@@ -1619,7 +1655,6 @@ async function getSsrRouteSeo(
   const clean = urlObj.pathname.replace(/\/+$/, '') || '/';
   const pagesCfg = defaults.pages || {};
   const privateTitles: Record<string, string> = {
-    '/login': 'Student Login – NEET MBBS Doctors',
     '/signup': 'Student Sign Up – NEET MBBS Doctors',
     '/admin': 'Admin Console – NEET MBBS Doctors',
     '/account': 'My Account – NEET MBBS Doctors',
@@ -1787,78 +1822,120 @@ async function getSsrRouteSeo(
     },
     '/mock-tests': {
       key: 'mock-tests',
-      title: 'NEET CBT Mock Tests – Online NEET Practice Tests | NEET MBBS Doctors',
-      description: 'Attempt realistic NTA-pattern NEET UG CBT mock tests online with a live timer, question palette, negative marking, and instant score analysis.',
+      title: 'NEET Mock Tests – Chapter-wise, Subject-wise & Full Syllabus',
+      description: 'Attempt NTA-pattern NEET CBT mock tests online: chapter-wise, subject-wise, and full syllabus tests with live timer and instant score analysis.',
       canonicalPath: '/mock-tests',
       breadcrumb: 'Mock Tests'
     },
+    '/study-materials': {
+      key: 'pdf-materials',
+      title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+      description: 'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+      canonicalPath: '/study-materials',
+      breadcrumb: 'Study Materials & PDFs'
+    },
     '/pdf-materials': {
       key: 'pdf-materials',
-      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
-      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdf-materials',
-      breadcrumb: 'PDF Study Materials'
+      title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+      description: 'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+      canonicalPath: '/study-materials',
+      breadcrumb: 'Study Materials & PDFs'
     },
     '/pdfs': {
       key: 'pdf-materials',
-      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
-      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdf-materials',
-      breadcrumb: 'PDF Study Materials'
+      title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+      description: 'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+      canonicalPath: '/study-materials',
+      breadcrumb: 'Study Materials & PDFs'
     },
     '/softcopy-pdf': {
       key: 'pdf-materials',
-      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
-      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdf-materials',
-      breadcrumb: 'PDF Study Materials'
+      title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+      description: 'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+      canonicalPath: '/study-materials',
+      breadcrumb: 'Study Materials & PDFs'
     },
     '/notes': {
       key: 'pdf-materials',
-      title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
-      description: 'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-      canonicalPath: '/pdf-materials',
-      breadcrumb: 'Short Notes'
+      title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+      description: 'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+      canonicalPath: '/study-materials',
+      breadcrumb: 'Study Materials & PDFs'
     },
     '/products': {
       key: 'books',
-      title: 'NEET Books & Physical Products – NEET MBBS Doctors',
-      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
+      title: 'NEET Books & Printed Study Materials – NEET MBBS Doctors',
+      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials from NEET MBBS Doctors.',
       canonicalPath: '/products',
-      breadcrumb: 'Physical Products'
+      breadcrumb: 'Physical Books'
     },
     '/books': {
       key: 'books',
-      title: 'NEET Books & Physical Products – NEET MBBS Doctors',
-      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
+      title: 'NEET Books & Printed Study Materials – NEET MBBS Doctors',
+      description: 'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials from NEET MBBS Doctors.',
       canonicalPath: '/products',
-      breadcrumb: 'Physical Products'
+      breadcrumb: 'Physical Books'
+    },
+    '/about': {
+      key: 'about',
+      title: 'About Us – NEET MBBS Doctors',
+      description: 'Learn about NEET MBBS Doctors, our mission, and our NCERT-aligned NEET mock tests, online courses, PDF study materials, and printed books.',
+      canonicalPath: '/about',
+      breadcrumb: 'About Us'
+    },
+    '/notifications': {
+      key: 'notifications',
+      title: 'Notifications & Announcements – NEET MBBS Doctors',
+      description: 'Latest announcements, new NEET CBT mock test releases, special offers, and important platform notices from NEET MBBS Doctors.',
+      canonicalPath: '/notifications',
+      breadcrumb: 'Notifications'
+    },
+    '/updates': {
+      key: 'updates',
+      title: 'Latest Updates & Notices – NEET MBBS Doctors',
+      description: 'Stay updated with recently published NEET mock tests, newly added PDF notes, books, and important exam preparation updates.',
+      canonicalPath: '/updates',
+      breadcrumb: 'Latest Updates'
+    },
+    '/contact': {
+      key: 'contact',
+      title: 'Contact NEET MBBS Doctors',
+      description: 'Contact the NEET MBBS Doctors support team for help with mock tests, courses, PDF downloads, book orders, payments, or account questions.',
+      canonicalPath: '/contact',
+      breadcrumb: 'Contact Us'
+    },
+    '/login': {
+      key: 'login',
+      title: 'Student Login – NEET MBBS Doctors',
+      description: 'Sign in to your NEET MBBS Doctors student account to access mock tests, online courses, scorecards, and PDF downloads.',
+      canonicalPath: '/login',
+      breadcrumb: 'Login'
     },
     '/categories': {
       key: 'categories',
-      title: 'NEET Study Resources & Test Categories',
-      description: 'Explore organized NEET UG preparation categories including chapter-wise tests, full subject tests, full syllabus mocks, books, and PDF notes.',
+      title: 'NEET Study Resources & Test Categories – NEET MBBS Doctors',
+      description: 'Explore organized NEET UG preparation categories including chapter-wise tests, subject-wise tests, full syllabus mocks, books, and PDF notes.',
       canonicalPath: '/categories',
       breadcrumb: 'Categories'
     },
     '/neet-pass': {
       key: 'neet-pass',
-      title: 'NEET Study Resources & Test Categories',
+      title: 'NEET Study Pass & Digital Notes – NEET MBBS Doctors',
       description: 'Explore downloadable NEET PDF study resources, high-yield NCERT short notes, and organized revision materials on NEET MBBS Doctors.',
       canonicalPath: '/neet-pass',
       breadcrumb: 'Study Pass'
     },
     '/courses': {
       key: 'neet-full-course',
-      title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
-      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+      title: 'NEET Online Courses – NEET MBBS Doctors',
+      description: 'Explore structured Class 11 and Class 12 NEET online courses with chapter-wise notes, formula sheets, and guided preparation on NEET MBBS Doctors.',
       canonicalPath: '/courses',
       breadcrumb: 'Courses'
     },
     '/course': {
       key: 'neet-full-course',
-      title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
-      description: 'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+      title: 'NEET Online Courses – NEET MBBS Doctors',
+      description: 'Explore structured Class 11 and Class 12 NEET online courses with chapter-wise notes, formula sheets, and guided preparation on NEET MBBS Doctors.',
       canonicalPath: '/courses',
       breadcrumb: 'Courses'
     }
@@ -1913,8 +1990,14 @@ async function getFreeTrialStateFromD1(db: D1Database) {
         await setStoreConfigJson(db, 'free_trial_config', config).catch(() => {});
         await putRtdbJson('config/free_trial_config', config).catch(() => {});
       }
-    } else if (selectedTest.status === 'draft' || selectedTest.visibility === 'draft' || selectedTest.visibility === 'unlisted') {
-      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
+    } else if (
+      selectedTest.status === 'draft' ||
+      selectedTest.visibility === 'draft' ||
+      selectedTest.visibility === 'unlisted' ||
+      selectedTest.visibility === 'hidden' ||
+      selectedTest.isHidden === true
+    ) {
+      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished, hidden, or unlisted. Popup automatically disabled.`;
       status = 'TEST_UNAVAILABLE';
       if (config.enabled || !config.autoDisabled || config.warning !== warning) {
         config.enabled = false;
@@ -2290,15 +2373,38 @@ export default {
     const pathname = url.pathname;
     const hostname = url.hostname.toLowerCase();
 
-    // Canonical domain 301 redirect: www.neetmbbsdoctors.site -> https://neetmbbsdoctors.site
-    if (hostname === 'www.neetmbbsdoctors.site') {
-      const target = new URL(`https://neetmbbsdoctors.site${pathname}${url.search}`);
+    // Single-hop canonical redirect:
+    // 1. www -> non-www, HTTP -> HTTPS on production domain
+    // 2. Strip trailing slashes on non-root document paths (e.g. /mock-tests/ -> /mock-tests)
+    // 3. Redirect legacy duplicate route aliases to single canonical URLs
+    const isProductionHost = hostname === 'neetmbbsdoctors.site' || hostname === 'www.neetmbbsdoctors.site';
+    const isDocGet = (request.method === 'GET' || request.method === 'HEAD') && !pathname.startsWith('/api/') && !pathname.startsWith('/storage/') && !pathname.startsWith('/assets/');
+    const ALIAS_REDIRECTS: Record<string, string> = {
+      '/pdf-materials': '/study-materials',
+      '/pdfs': '/study-materials',
+      '/softcopy-pdf': '/study-materials',
+      '/notes': '/study-materials',
+      '/books': '/products',
+      '/course': '/courses',
+      '/about-us': '/about',
+      '/contact-us': '/contact'
+    };
+    let canonicalPath = pathname;
+    if (isDocGet && pathname.length > 1 && pathname.endsWith('/') && !/\.[a-zA-Z0-9]{1,8}$/.test(pathname)) {
+      canonicalPath = pathname.replace(/\/+$/, '') || '/';
+    }
+    if (isDocGet && ALIAS_REDIRECTS[canonicalPath]) {
+      canonicalPath = ALIAS_REDIRECTS[canonicalPath];
+    }
+    const needsProdOriginRedirect =
+      (hostname === 'www.neetmbbsdoctors.site') ||
+      (hostname === 'neetmbbsdoctors.site' && url.protocol === 'http:');
+    if (isProductionHost && (needsProdOriginRedirect || canonicalPath !== pathname)) {
+      const target = new URL(`https://neetmbbsdoctors.site${canonicalPath}${url.search}`);
       return Response.redirect(target.toString(), 301);
     }
-
-    // Enforce HTTPS on custom production domain
-    if (hostname === 'neetmbbsdoctors.site' && url.protocol === 'http:') {
-      const target = new URL(`https://neetmbbsdoctors.site${pathname}${url.search}`);
+    if (!isProductionHost && isDocGet && canonicalPath !== pathname) {
+      const target = new URL(`${url.protocol}//${url.host}${canonicalPath}${url.search}`);
       return Response.redirect(target.toString(), 301);
     }
 
@@ -2351,12 +2457,23 @@ export default {
       pathname === '/config.js' ||
       pathname === '/favicon.svg' ||
       pathname === '/favicon.ico' ||
+      pathname === '/favicon-16x16.png' ||
+      pathname === '/favicon-32x32.png' ||
+      pathname === '/favicon-48x48.png' ||
+      pathname === '/favicon-192x192.png' ||
+      pathname === '/favicon-512x512.png' ||
       pathname === '/apple-touch-icon.png' ||
       pathname === '/site.webmanifest' ||
       pathname === '/logo.svg' ||
       /\.(?:js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|pdf|json|webmanifest)$/i.test(pathname);
     if (!pathname.startsWith('/api/') && !pathname.startsWith('/storage/') && isStaticAssetPath && env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const ct = (assetRes.headers.get('content-type') || '').toLowerCase();
+      // Never serve SPA index.html (200 text/html) for missing favicon/image/manifest files
+      if (/\.(?:png|jpe?g|webp|gif|svg|ico|webmanifest)$/i.test(pathname) && ct.includes('text/html')) {
+        return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+      }
+      return assetRes;
     }
 
     // Health Check
@@ -3341,6 +3458,31 @@ export default {
           });
         }
 
+        if (!subRoute && (request.method === 'PATCH' || request.method === 'PUT')) {
+          const auth = isAdminAuthorized(request);
+          if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
+          const body: any = await request.json().catch(() => ({}));
+          const isHidden = Boolean(body.isHidden);
+          const visibility = body.visibility === 'hidden' || isHidden ? 'hidden' : 'public';
+          const now = new Date().toISOString();
+          let existingData: any = {};
+          if (jobRow?.data && typeof jobRow.data === 'string') {
+            try { existingData = JSON.parse(jobRow.data); } catch {}
+          }
+          const updatedData = {
+            ...existingData,
+            isHidden,
+            visibility,
+            updatedAt: now
+          };
+          await db
+            .prepare(`UPDATE parser2_jobs SET data = ?1, updated_at = ?2 WHERE id = ?3`)
+            .bind(JSON.stringify(updatedData), now, jobId)
+            .run();
+          const refreshedRow: any = await db.prepare(`SELECT * FROM parser2_jobs WHERE id = ?`).bind(jobId).first();
+          return jsonResponse({ success: true, job: mapJobRow(refreshedRow) });
+        }
+
         if (!subRoute && request.method === 'DELETE') {
           const auth = isAdminAuthorized(request);
           if (!auth.ok) return jsonResponse({ success: false, error: 'Unauthorized' }, 403);
@@ -4185,9 +4327,9 @@ export default {
           const remainingProducts = await getAllProductsFromD1(db, false);
           const r2Cleanup = await deleteUnreferencedR2Keys(env, db, candidateR2Keys, remainingProducts);
 
-          // Mirror deletion to Firebase RTDB so other live tabs/devices update immediately
+          // Also remove matching entries from legacy Firebase RTDB (both keyed and array-indexed)
           await Promise.allSettled([
-            deleteRtdbJson(`products/${encodeURIComponent(productId)}`),
+            deleteProductFromFirebaseRtdb(productId),
             purgeWorkerProductCache(url)
           ]);
 
@@ -4327,7 +4469,7 @@ export default {
           const r2Cleanup = await deleteUnreferencedR2Keys(env, db, candidateR2Keys, remainingProducts);
 
           await Promise.allSettled([
-            deleteRtdbJson(`products/${encodeURIComponent(id)}`),
+            deleteProductFromFirebaseRtdb(id),
             purgeWorkerProductCache(url)
           ]);
 
@@ -4893,9 +5035,18 @@ export default {
             }
           }
 
-          const allowedFreq = new Set(['every_visit', 'once_per_session', 'once_per_day']);
+          const allowedFreq = new Set([
+            'always',
+            'every_visit',
+            'once_per_session',
+            'once_per_day',
+            'twice_per_24h',
+            'once_ever',
+            'custom'
+          ]);
           const allowedPolicy = new Set(['unlimited', 'once_per_user', 'once_per_day']);
           const now = new Date().toISOString();
+          const parsedMaxShows = Math.max(1, Math.min(50, Math.floor(Number(body.maxShowsPer24h) || 3)));
           const savedConfig = {
             ...DEFAULT_FREE_TRIAL_WORKER_CONFIG,
             enabled,
@@ -4908,6 +5059,7 @@ export default {
             bannerObjectPosition: String(body.bannerObjectPosition || '50% 50%').replace(/[^0-9%.\s]/g, '').trim() || '50% 50%',
             durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
             frequency: allowedFreq.has(body.frequency) ? body.frequency : 'once_per_session',
+            maxShowsPer24h: parsedMaxShows,
             attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : 'unlimited',
             autoDisabled,
             warning,
@@ -5351,11 +5503,34 @@ export default {
         `<meta name="twitter:image" content="${escapeHtmlAttr(seo.ogImage)}" />`
       );
 
-      // Update noscript fallback heading & description for non-JS crawlers
-      html = html.replace(
-        /<h1>[\s\S]*?<\/h1>\s*<p>[\s\S]*?<\/p>/i,
-        `<h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>`
-      );
+      // Inject rich, route-specific semantic HTML inside #seo-ssr-shell so Googlebot
+      // reads actual heading, copy, and internal links immediately without waiting for JS.
+      const ssrNavHtml = [
+        '<nav aria-label="Main navigation">',
+        '  <h2>Explore NEET MBBS Doctors</h2>',
+        '  <ul>',
+        '    <li><a href="/">Home</a> – Online NEET preparation portal.</li>',
+        '    <li><a href="/mock-tests">Mock Tests</a> – Chapter-wise, subject-wise and full syllabus NEET CBT mock tests.</li>',
+        '    <li><a href="/courses">Courses</a> – Structured NEET Class 11 and Class 12 online courses.</li>',
+        '    <li><a href="/study-materials">Study Materials &amp; PDFs</a> – NCERT PDF notes, short notes and revision materials.</li>',
+        '    <li><a href="/products">Physical Books</a> – Printed NEET books and question banks.</li>',
+        '    <li><a href="/login">Login</a> – Student login and registration.</li>',
+        '    <li><a href="/about">About Us</a> – Learn about NEET MBBS Doctors.</li>',
+        '    <li><a href="/contact">Contact Us</a> – Direct helpline and student support.</li>',
+        '    <li><a href="/notifications">Notifications</a> – Announcements and new test releases.</li>',
+        '    <li><a href="/updates">Latest Updates</a> – Recently added tests, notes and books.</li>',
+        '  </ul>',
+        '</nav>'
+      ].join('\n        ');
+      const ssrBodyHtml = `<div id="seo-ssr-shell" class="max-w-4xl mx-auto p-6 bg-white text-slate-900">\n        <header>\n          <h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>\n        </header>\n        ${ssrNavHtml}\n      </div>`;
+      if (/<div id="seo-ssr-shell"[\s\S]*?<\/div>/i.test(html)) {
+        html = html.replace(/<div id="seo-ssr-shell"[\s\S]*?<\/div>/i, ssrBodyHtml);
+      } else {
+        html = html.replace(
+          /<h1>[\s\S]*?<\/h1>\s*<p>[\s\S]*?<\/p>/i,
+          `<h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>`
+        );
+      }
 
       const safeGsc = extractSafeGscToken(seoDefaults.gscVerificationCode || '');
       if (safeGsc && !html.includes('name="google-site-verification"')) {

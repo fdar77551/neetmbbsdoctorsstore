@@ -1,8 +1,9 @@
 {
   "name": "NEET MBBS Doctors",
   "short_name": "NEET MBBS Doctors",
-  "description": "Online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT short notes, PDF study materials, and books.",
+  "description": "Online NEET UG preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT short notes, PDF study materials, courses, and physical books.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#ffffff",
   "theme_color": "#1d4ed8",
@@ -16,13 +17,13 @@
       "src": "/favicon-192x192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
       "src": "/favicon-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

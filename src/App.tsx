@@ -84,6 +84,10 @@ import {
   shouldShowFreeTrialPopup
 } from './lib/freeTrialData';
 import { applyGscVerificationMeta, updatePageSeo, updateProductSeo } from './lib/seo';
+import { NotificationsView } from './components/NotificationsView';
+import { LatestUpdatesView } from './components/LatestUpdatesView';
+import { ContactSupportView } from './components/ContactSupportView';
+import { AboutUsView } from './components/AboutUsView';
 
 export default function App() {
   // Navigation & View States
@@ -423,7 +427,7 @@ export default function App() {
     setSelectedFormat(format);
     setSelectedCategoryFilter('all');
     setCurrentScreen('format-listing');
-    const nextPath = format === 'pdf' ? '/pdfs' : '/books';
+    const nextPath = format === 'pdf' ? '/study-materials' : '/products';
     if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
       window.history.pushState({ screen: 'format-listing', format }, '', nextPath);
     }
@@ -457,11 +461,19 @@ export default function App() {
       } else if (path === 'neet-pass' || path === 'pass') {
         setSelectedFormat('pdf');
         setCurrentScreen('neet-pass');
+      } else if (path === 'notifications') {
+        setCurrentScreen('notifications');
+      } else if (path === 'updates') {
+        setCurrentScreen('updates');
+      } else if (path === 'contact' || path === 'contact-us') {
+        setCurrentScreen('contact');
+      } else if (path === 'about' || path === 'about-us') {
+        setCurrentScreen('about');
       } else if (path === 'orders' || path === 'my-orders') {
         setCurrentScreen('orders');
       } else if (path === 'my-pdfs') {
         setCurrentScreen('pdfs');
-      } else if (path === 'pdfs' || path === 'pdf-materials' || path === 'softcopy-pdf' || path === 'notes') {
+      } else if (path === 'study-materials' || path === 'pdfs' || path === 'pdf-materials' || path === 'softcopy-pdf' || path === 'notes') {
         setSelectedFormat('pdf');
         setCurrentScreen('format-listing');
       } else if (path === 'account' || path === 'profile') {
@@ -527,8 +539,8 @@ export default function App() {
     }
     let path = screen === 'home' ? '/' : `/${screen}`;
     if (screen === 'pdfs') path = '/my-pdfs';
-    else if (screen === 'format-listing') path = selectedFormat === 'pdf' ? '/pdfs' : '/books';
-    else if (screen === 'neet-full-course') path = '/course';
+    else if (screen === 'format-listing') path = selectedFormat === 'pdf' ? '/study-materials' : '/products';
+    else if (screen === 'neet-full-course') path = '/courses';
     else if (screen === 'mock-test-cbt') path = '/mock-tests/cbt';
     else if (screen === 'mock-test-result') path = '/mock-tests/result';
     if (window.location.pathname + window.location.search !== path) {
@@ -542,6 +554,7 @@ export default function App() {
     const targetUrl = new URL(rawPath, window.location.origin);
     const clean = targetUrl.pathname.replace(/^\/+|\/+$/g, '');
     const cat = targetUrl.searchParams.get('category');
+    let nextHref = `${targetUrl.pathname}${targetUrl.search}`;
 
     if (clean === 'login') {
       setAuthInitialMode('login');
@@ -553,23 +566,38 @@ export default function App() {
       return;
     }
 
-    if (clean === 'pdfs' || clean === 'notes' || clean === 'softcopy-pdf') {
+    if (clean === 'study-materials' || clean === 'pdf-materials' || clean === 'pdfs' || clean === 'notes' || clean === 'softcopy-pdf') {
       setSelectedFormat('pdf');
       setSelectedCategoryFilter('all');
       setCurrentScreen('format-listing');
-    } else if (clean === 'books') {
+      nextHref = `/study-materials${targetUrl.search}`;
+    } else if (clean === 'products' || clean === 'books') {
       setSelectedFormat('book');
       setSelectedCategoryFilter('all');
       setCurrentScreen('format-listing');
+      nextHref = `/products${targetUrl.search}`;
     } else if (clean === 'mock-tests' || clean === 'categories') {
       setCurrentScreen('mock-tests');
-    } else if (clean === 'course') {
+    } else if (clean === 'courses' || clean === 'course') {
       setCurrentScreen('neet-full-course');
+      nextHref = `/courses${targetUrl.search}`;
+    } else if (clean === 'notifications') {
+      setCurrentScreen('notifications');
+    } else if (clean === 'updates') {
+      setCurrentScreen('updates');
+    } else if (clean === 'contact' || clean === 'contact-us') {
+      setCurrentScreen('contact');
+      nextHref = '/contact';
+    } else if (clean === 'about' || clean === 'about-us') {
+      setCurrentScreen('about');
+      nextHref = '/about';
+    } else if (clean === 'account' || clean === 'profile') {
+      setCurrentScreen('account');
+      nextHref = '/account';
     } else {
       setCurrentScreen('home');
     }
 
-    const nextHref = `${targetUrl.pathname}${targetUrl.search}`;
     if (window.location.pathname + window.location.search !== nextHref) {
       window.history.pushState({ screen: clean || 'home', category: cat }, '', nextHref);
     }
@@ -603,7 +631,7 @@ export default function App() {
       return;
     }
     if (currentScreen === 'format-listing') {
-      updatePageSeo(selectedFormat === 'pdf' ? 'pdf-materials' : 'books', undefined, seoConfig);
+      updatePageSeo(selectedFormat === 'pdf' ? 'study-materials' : 'books', undefined, seoConfig);
       return;
     }
     if (currentScreen === 'mock-tests') {
@@ -867,6 +895,7 @@ export default function App() {
             isHomeView={currentScreen === 'home'}
             currentScreen={currentScreen}
             onNavigate={handleNavigateScreen}
+            onNavigateLink={handleFooterNavigate}
             hideDigitalPassSection={useSimplePdfLayout}
           />
         )}
@@ -963,6 +992,40 @@ export default function App() {
                 onSupportClick={() => setIsSupportOpen(true)}
               />
             </div>
+          )}
+
+          {/* ================= NOTIFICATIONS SECTION ================= */}
+          {currentScreen === 'notifications' && (
+            <NotificationsView
+              tests={mockTestsList}
+              products={publicProducts}
+              freeTrialConfig={freeTrialConfig}
+              onNavigateLink={handleFooterNavigate}
+            />
+          )}
+
+          {/* ================= LATEST UPDATES SECTION ================= */}
+          {currentScreen === 'updates' && (
+            <LatestUpdatesView
+              tests={mockTestsList}
+              products={publicProducts}
+              onNavigateLink={handleFooterNavigate}
+            />
+          )}
+
+          {/* ================= CONTACT & SUPPORT SECTION ================= */}
+          {currentScreen === 'contact' && (
+            <ContactSupportView
+              userProfile={userProfile}
+              onNavigateLink={handleFooterNavigate}
+            />
+          )}
+
+          {/* ================= ABOUT US SECTION ================= */}
+          {currentScreen === 'about' && (
+            <AboutUsView
+              onNavigateLink={handleFooterNavigate}
+            />
           )}
 
           {/* ================= MOCK TESTS SECTION ================= */}

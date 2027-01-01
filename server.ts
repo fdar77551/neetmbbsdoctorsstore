@@ -371,11 +371,8 @@ function restoreCloudflareSettingsFromDb() {
       if (savedCf.d1DatabaseId) CF_D1_DATABASE_ID = savedCf.d1DatabaseId;
       if (savedCf.d1Name) CF_D1_NAME = savedCf.d1Name;
     }
-    if (CF_API_TOKEN) {
-      setTimeout(() => {
-        syncAllProductsToD1Internal().catch(e => console.warn("Auto D1 sync on boot note:", e.message));
-      }, 1500);
-    }
+    // Never auto-push local store_database.json products into Cloudflare D1 on boot.
+    // Cloudflare D1 is the sole authoritative database for products.
   } catch (e) {
     console.warn("Could not restore Cloudflare settings from DB:", e);
   }
@@ -411,7 +408,7 @@ async function initD1Tables() {
   if (!CF_API_TOKEN) return;
   const schemas = [
     `CREATE TABLE IF NOT EXISTS users (uid TEXT PRIMARY KEY, email TEXT UNIQUE, displayName TEXT, role TEXT, createdAt TEXT, totalOrders INTEGER, totalSpent REAL, photoURL TEXT, avatarUrl TEXT);`,
-    `CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, title TEXT, author TEXT, type TEXT, category TEXT, price REAL, originalPrice REAL, rating REAL, reviewsCount INTEGER, coverImage TEXT, sampleImages TEXT, pdfUrl TEXT, description TEXT, features TEXT, tags TEXT, pages INTEGER, edition TEXT, isbn TEXT, inStock INTEGER, isBestSeller INTEGER, createdAt TEXT);`,
+    `CREATE TABLE IF NOT EXISTS products (id TEXT PRIMARY KEY, title TEXT, author TEXT, type TEXT, category TEXT, price REAL, originalPrice REAL, rating REAL, reviewsCount INTEGER, coverImage TEXT, sampleImages TEXT, pdfUrl TEXT, description TEXT, features TEXT, tags TEXT, pages INTEGER, edition TEXT, isbn TEXT, inStock INTEGER, isBestSeller INTEGER, createdAt TEXT, data TEXT, updated_at TEXT);`,
     `CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, userId TEXT, userEmail TEXT, userName TEXT, items TEXT, totalAmount REAL, paymentId TEXT, razorpayOrderId TEXT, paymentStatus TEXT, shippingAddress TEXT, status TEXT, orderDate TEXT, invoiceNumber TEXT, notes TEXT);`,
     `CREATE TABLE IF NOT EXISTS payment_records (id TEXT PRIMARY KEY, orderId TEXT, paymentId TEXT, amount REAL, status TEXT, gateway TEXT, signature TEXT, createdAt TEXT);`,
     `CREATE TABLE IF NOT EXISTS pdf_access (id TEXT PRIMARY KEY, userId TEXT, userEmail TEXT, productId TEXT, orderId TEXT, grantedAt TEXT);`,
@@ -429,21 +426,105 @@ async function initD1Tables() {
     for (const sql of schemas) {
       await queryCloudflareD1(sql);
     }
+    // Ensure newer JSON & timestamp columns exist on legacy products tables (safe no-op if already present)
+    await queryCloudflareD1(`ALTER TABLE products ADD COLUMN data TEXT;`).catch(() => {});
+    await queryCloudflareD1(`ALTER TABLE products ADD COLUMN updated_at TEXT;`).catch(() => {});
     await ensureParser2D1Tables();
   } catch (err: any) {
     console.warn("initD1Tables notice:", err.message);
   }
 }
 
-// Direct Product to Cloudflare D1 Synchronizer
+function parseD1ProductRowServer(r: any): any {
+  if (!r) return null;
+  let dataObj: any = {};
+  if (typeof r.data === "string" && r.data.trim()) {
+    try { dataObj = JSON.parse(r.data); } catch {}
+  }
+  const safeJsonArr = (v: any) => {
+    if (Array.isArray(v)) return v;
+    try { const a = JSON.parse(v || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+  };
+  return {
+    ...dataObj,
+    id: dataObj.id || r.id,
+    title: dataObj.title ?? r.title ?? "",
+    author: dataObj.author ?? r.author ?? "Verified Specialists",
+    type: dataObj.type ?? r.type ?? "book",
+    category: dataObj.category ?? r.category ?? "General",
+    price: Number(dataObj.price ?? r.price ?? 0),
+    originalPrice: Number(dataObj.originalPrice ?? r.originalPrice ?? 0),
+    rating: Number(dataObj.rating ?? r.rating ?? 4.8),
+    reviewsCount: Number(dataObj.reviewsCount ?? r.reviewsCount ?? 0),
+    coverImage: dataObj.coverImage ?? r.coverImage ?? "",
+    sampleImages: Array.isArray(dataObj.sampleImages) ? dataObj.sampleImages : safeJsonArr(r.sampleImages),
+    pdfUrl: dataObj.pdfUrl ?? r.pdfUrl ?? undefined,
+    description: dataObj.description ?? r.description ?? "",
+    features: Array.isArray(dataObj.features) ? dataObj.features : safeJsonArr(r.features),
+    tags: Array.isArray(dataObj.tags) ? dataObj.tags : safeJsonArr(r.tags),
+    pages: dataObj.pages !== undefined ? Number(dataObj.pages) : Number(r.pages || 0),
+    edition: dataObj.edition ?? r.edition ?? "",
+    isbn: dataObj.isbn ?? r.isbn ?? "",
+    inStock: dataObj.inStock !== undefined ? Boolean(dataObj.inStock) : r.inStock !== 0,
+    isBestSeller: dataObj.isBestSeller !== undefined ? Boolean(dataObj.isBestSeller) : Boolean(r.isBestSeller),
+    createdAt: dataObj.createdAt ?? r.createdAt ?? new Date().toISOString(),
+    updatedAt: dataObj.updatedAt ?? r.updated_at ?? undefined
+  };
+}
+
+function sortProductsNewestFirstServer(list: any[]): any[] {
+  return [...list].sort((a, b) => {
+    const tA = a?.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const tB = b?.createdAt ? new Date(b.createdAt).getTime() : 0;
+    if (tB !== tA) return tB - tA;
+    const nA = parseInt(String(a?.id || "").replace(/\D/g, ""), 10) || 0;
+    const nB = parseInt(String(b?.id || "").replace(/\D/g, ""), 10) || 0;
+    if (nB !== nA) return nB - nA;
+    return String(b?.id || "").localeCompare(String(a?.id || ""));
+  });
+}
+
+async function fetchProductsFromD1Authoritative(): Promise<{ ok: boolean; products: any[]; error?: string }> {
+  if (!CF_API_TOKEN) return { ok: false, products: [], error: "CF_API_TOKEN not configured" };
+  try {
+    await initD1Tables();
+    const d1Res = await queryCloudflareD1(`SELECT * FROM products`);
+    if (d1Res?.success && Array.isArray(d1Res.result?.[0]?.results)) {
+      const rows = d1Res.result[0].results;
+      const parsed = sortProductsNewestFirstServer(rows.map(parseD1ProductRowServer).filter((p: any) => p && p.id));
+      return { ok: true, products: parsed };
+    }
+    return { ok: false, products: [], error: d1Res?.error || d1Res?.message || "Invalid D1 response" };
+  } catch (err: any) {
+    return { ok: false, products: [], error: err.message };
+  }
+}
+
+// Direct Product to Cloudflare D1 Synchronizer (always persists full JSON data column!)
 async function syncProductToD1(product: any) {
   if (!CF_API_TOKEN) return { success: false, message: "No Cloudflare API token configured" };
   try {
     await initD1Tables();
+    const now = new Date().toISOString();
     const safeCover = typeof product.coverImage === 'string' && !product.coverImage.startsWith('data:') ? product.coverImage : '';
     const safePdf = typeof product.pdfUrl === 'string' && !product.pdfUrl.startsWith('data:') ? product.pdfUrl : '';
+    const fullProduct = {
+      ...product,
+      coverImage: safeCover,
+      pdfUrl: safePdf || undefined,
+      updatedAt: product.updatedAt || now
+    };
+    const fullJson = JSON.stringify(fullProduct);
     const result = await queryCloudflareD1(
-      `INSERT OR REPLACE INTO products (id, title, author, type, category, price, originalPrice, rating, reviewsCount, coverImage, sampleImages, pdfUrl, description, features, tags, pages, edition, isbn, inStock, isBestSeller, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO products (id, title, author, type, category, price, originalPrice, rating, reviewsCount, coverImage, sampleImages, pdfUrl, description, features, tags, pages, edition, isbn, inStock, isBestSeller, createdAt, data, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         title=excluded.title, author=excluded.author, type=excluded.type, category=excluded.category,
+         price=excluded.price, originalPrice=excluded.originalPrice, rating=excluded.rating, reviewsCount=excluded.reviewsCount,
+         coverImage=excluded.coverImage, sampleImages=excluded.sampleImages, pdfUrl=excluded.pdfUrl,
+         description=excluded.description, features=excluded.features, tags=excluded.tags,
+         pages=excluded.pages, edition=excluded.edition, isbn=excluded.isbn, inStock=excluded.inStock,
+         isBestSeller=excluded.isBestSeller, createdAt=excluded.createdAt, data=excluded.data, updated_at=excluded.updated_at`,
       [
         product.id,
         product.title || '',
@@ -465,7 +546,9 @@ async function syncProductToD1(product: any) {
         product.isbn || '',
         product.inStock !== false ? 1 : 0,
         product.isBestSeller ? 1 : 0,
-        product.createdAt || new Date().toISOString()
+        product.createdAt || now,
+        fullJson,
+        now
       ]
     );
     return result;
@@ -536,9 +619,37 @@ async function deleteFromFirebaseRTDB(path: string): Promise<boolean> {
   }
 }
 
+async function deleteProductFromFirebaseRTDB(productId: string): Promise<boolean> {
+  const cleanId = String(productId || "").trim();
+  if (!cleanId) return false;
+  let removed = false;
+  try {
+    if (await deleteFromFirebaseRTDB(`products/${encodeURIComponent(cleanId)}`)) {
+      removed = true;
+    }
+  } catch {}
+  try {
+    const snapshot = await fetchFromFirebaseRTDB("products");
+    if (snapshot && typeof snapshot === "object") {
+      const entries = Array.isArray(snapshot)
+        ? snapshot.map((v, i) => [String(i), v] as const)
+        : Object.entries(snapshot);
+      const matchingKeys = entries
+        .filter(([key, val]: readonly [string, any]) => key === cleanId || (val && String(val.id || "").trim() === cleanId))
+        .map(([key]) => key);
+      await Promise.allSettled(
+        matchingKeys.map(key => deleteFromFirebaseRTDB(`products/${encodeURIComponent(key)}`))
+      );
+      if (matchingKeys.length > 0) removed = true;
+    }
+  } catch {}
+  return removed;
+}
+
 function isProductPubliclyVisible(p: any): boolean {
   if (!p || !p.id) return false;
   if (p.isDeleted === true) return false;
+  if (p.isHidden === true) return false;
   if (p.isActive === false) return false;
   if (p.isPublished === false) return false;
   const status = String(p.status || "").toLowerCase().trim();
@@ -654,22 +765,11 @@ async function deleteUnreferencedR2Files(
 async function hydrateDualDatabases() {
   try {
     const db = loadDatabase();
-    const deletedProdIds = new Set<string>(Array.isArray(db.deleted_product_ids) ? db.deleted_product_ids : []);
-    
-    // 1. Check if Firebase Realtime Database has products (skip any explicitly deleted IDs)
-    const remoteProducts = await fetchFromFirebaseRTDB("products");
-    if (remoteProducts && (Array.isArray(remoteProducts) || typeof remoteProducts === 'object')) {
-      const prodList: any[] = (Array.isArray(remoteProducts) ? remoteProducts.filter(Boolean) : Object.values(remoteProducts))
-        .filter((p: any) => p && p.id && !deletedProdIds.has(String(p.id).trim()));
-      if (prodList.length > 0) {
-        for (const p of prodList) {
-          const exists = db.products.findIndex(localP => localP.id === p.id);
-          if (exists >= 0) {
-            db.products[exists] = { ...db.products[exists], ...p };
-          } else {
-            db.products.push(p);
-          }
-        }
+    // Products are strictly authoritative in Cloudflare D1 — NEVER pull or resurrect products from Firebase RTDB.
+    if (CF_API_TOKEN) {
+      const d1Check = await fetchProductsFromD1Authoritative();
+      if (d1Check.ok) {
+        db.products = d1Check.products;
         saveDatabase(db);
       }
     }
@@ -776,10 +876,7 @@ async function hydrateDualDatabases() {
       }
     }
 
-    // 7. Sync any local data to Firebase RTDB
-    if (db.products.length > 0) {
-      await syncToFirebaseRTDB("products", db.products);
-    }
+    // 7. Sync non-product data to Firebase RTDB (products are strictly Cloudflare D1 only!)
     if (db.banners.length > 0) {
       await syncToFirebaseRTDB("banners", db.banners);
     }
@@ -2071,7 +2168,14 @@ app.post(["/api/upload", "/api/r2/upload", "/api/r2/upload-base64"], upload.any(
 
 // Helper to extract clean object key from any URL or path
 function extractCleanR2Key(inputKey: string): string {
-  let clean = decodeURIComponent(inputKey || "").trim();
+  let raw = String(inputKey || "").trim();
+  let clean = raw;
+  try {
+    clean = decodeURIComponent(raw);
+  } catch {
+    clean = raw;
+  }
+  clean = clean.split("?")[0].split("#")[0].trim();
   if (clean.includes(".r2.dev/")) {
     clean = clean.split(".r2.dev/")[1] || clean;
   } else if (clean.includes(".r2.cloudflarestorage.com/")) {
@@ -2111,6 +2215,7 @@ app.get("/api/r2/file/*", async (req, res) => {
     }
 
     const cleanKey = extractCleanR2Key(rawKey);
+    const isExternalUrl = rawKey.startsWith("http://") || rawKey.startsWith("https://");
 
     // 1. Check in-memory cache first
     const cached = fileBufferCache.get(cleanKey) || fileBufferCache.get(rawKey);
@@ -2120,8 +2225,8 @@ app.get("/api/r2/file/*", async (req, res) => {
       return res.send(cached.buffer);
     }
 
-    // 2. Fetch from Cloudflare R2 S3 Bucket
-    if (r2Client) {
+    // 2. Fetch from Cloudflare R2 S3 Bucket (skip when rawKey is an external non-R2 URL)
+    if (r2Client && cleanKey && (!isExternalUrl || rawKey.includes(".r2.dev/") || rawKey.includes(".r2.cloudflarestorage.com/"))) {
       try {
         const getCmd = new GetObjectCommand({
           Bucket: CLOUDFLARE_R2_BUCKET,
@@ -2140,7 +2245,16 @@ app.get("/api/r2/file/*", async (req, res) => {
           return res.send(buffer);
         }
       } catch (s3Err: any) {
-        console.warn("Error fetching file from R2 S3:", s3Err.message);
+        const errName = String(s3Err?.name || s3Err?.Code || "");
+        const errStatus = Number(s3Err?.$metadata?.httpStatusCode || 0);
+        const isNotFound =
+          errName === "NoSuchKey" ||
+          errName === "NotFound" ||
+          errStatus === 404 ||
+          String(s3Err?.message || "").toLowerCase().includes("does not exist");
+        if (!isNotFound) {
+          console.warn("Error fetching file from R2 S3:", s3Err?.message || errName);
+        }
       }
     }
 
@@ -2339,10 +2453,9 @@ app.post("/api/cloudflare/config", async (req, res) => {
     };
     saveDatabase(db);
 
-    // If API Token is present, automatically initialize D1 tables & sync all products
+    // If API Token is present, initialize D1 schema only — never auto-push stale local products into D1!
     if (CF_API_TOKEN) {
       initD1Tables().catch(err => console.warn("D1 tables init note:", err));
-      syncAllProductsToD1Internal().catch(err => console.warn("D1 sync note:", err));
     }
 
     return res.json({
@@ -2406,36 +2519,13 @@ app.post("/api/cloudflare/d1/sync-products", async (_req, res) => {
 
     for (const product of db.products) {
       if (!product || !product.id) continue;
-      const result = await queryCloudflareD1(
-        `INSERT OR REPLACE INTO products (id, title, author, type, category, price, originalPrice, rating, reviewsCount, coverImage, sampleImages, pdfUrl, description, features, tags, pages, edition, isbn, inStock, isBestSeller, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          product.id,
-          product.title || '',
-          product.author || 'Verified Specialists',
-          product.type || 'book',
-          product.category || 'General',
-          Number(product.price || 0),
-          Number(product.originalPrice || 0),
-          Number(product.rating || 4.8),
-          Number(product.reviewsCount || 0),
-          typeof product.coverImage === 'string' && !product.coverImage.startsWith('data:') ? product.coverImage : '',
-          JSON.stringify(product.sampleImages || []),
-          typeof product.pdfUrl === 'string' && !product.pdfUrl.startsWith('data:') ? product.pdfUrl : '',
-          product.description || '',
-          JSON.stringify(product.features || []),
-          JSON.stringify(product.tags || []),
-          Number(product.pages || 0),
-          product.edition || '',
-          product.isbn || '',
-          product.inStock !== false ? 1 : 0,
-          product.isBestSeller ? 1 : 0,
-          product.createdAt || new Date().toISOString()
-        ]
-      );
+      const result = await syncProductToD1(product);
       if (result && result.success !== false) {
         syncedCount++;
       } else if (result?.errors && result.errors.length > 0) {
         errors.push(result.errors[0]?.message || 'Query error');
+      } else if (result?.error) {
+        errors.push(result.error);
       }
     }
 
@@ -2727,48 +2817,15 @@ app.get(["/api/db/products", "/api/d1/products"], async (req, res) => {
     let allProducts = Array.isArray(db.products) ? db.products : [];
     let source = "node_store_db";
 
-    // When Cloudflare D1 REST API token is configured, read from production D1 as authoritative source
+    // When Cloudflare D1 REST API token is configured, read from production D1 as sole authoritative source
+    // and mirror the exact live list into local cache so deleted products never linger locally.
     if (CF_API_TOKEN) {
-      await initD1Tables();
-      const d1Res = await queryCloudflareD1(`SELECT * FROM products`);
-      if (d1Res?.success && Array.isArray(d1Res.result?.[0]?.results)) {
-        const rows = d1Res.result[0].results;
-        const parsed = rows.map((r: any) => {
-          let dataObj: any = {};
-          if (typeof r.data === "string" && r.data.trim()) {
-            try { dataObj = JSON.parse(r.data); } catch {}
-          }
-          const safeJsonArr = (v: any) => {
-            if (Array.isArray(v)) return v;
-            try { const a = JSON.parse(v || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
-          };
-          return {
-            ...dataObj,
-            id: dataObj.id || r.id,
-            title: dataObj.title ?? r.title ?? "",
-            author: dataObj.author ?? r.author ?? "Verified Specialists",
-            type: dataObj.type ?? r.type ?? "book",
-            category: dataObj.category ?? r.category ?? "General",
-            price: Number(dataObj.price ?? r.price ?? 0),
-            originalPrice: Number(dataObj.originalPrice ?? r.originalPrice ?? 0),
-            rating: Number(dataObj.rating ?? r.rating ?? 4.8),
-            reviewsCount: Number(dataObj.reviewsCount ?? r.reviewsCount ?? 0),
-            coverImage: dataObj.coverImage ?? r.coverImage ?? "",
-            sampleImages: Array.isArray(dataObj.sampleImages) ? dataObj.sampleImages : safeJsonArr(r.sampleImages),
-            pdfUrl: dataObj.pdfUrl ?? r.pdfUrl ?? undefined,
-            description: dataObj.description ?? r.description ?? "",
-            features: Array.isArray(dataObj.features) ? dataObj.features : safeJsonArr(r.features),
-            tags: Array.isArray(dataObj.tags) ? dataObj.tags : safeJsonArr(r.tags),
-            pages: dataObj.pages !== undefined ? Number(dataObj.pages) : Number(r.pages || 0),
-            edition: dataObj.edition ?? r.edition ?? "",
-            isbn: dataObj.isbn ?? r.isbn ?? "",
-            inStock: dataObj.inStock !== undefined ? Boolean(dataObj.inStock) : r.inStock !== 0,
-            isBestSeller: dataObj.isBestSeller !== undefined ? Boolean(dataObj.isBestSeller) : Boolean(r.isBestSeller),
-            createdAt: dataObj.createdAt ?? r.createdAt ?? new Date().toISOString()
-          };
-        }).filter((p: any) => p && p.id);
-        allProducts = parsed;
+      const d1Check = await fetchProductsFromD1Authoritative();
+      if (d1Check.ok) {
+        allProducts = d1Check.products;
         source = "cloudflare_d1";
+        db.products = d1Check.products;
+        saveDatabase(db);
       }
     }
 
@@ -2846,12 +2903,12 @@ app.post(["/api/db/products", "/api/d1/products"], async (req, res) => {
           });
         }
       }
+      const d1After = await fetchProductsFromD1Authoritative();
+      if (d1After.ok) {
+        db.products = d1After.products;
+        saveDatabase(db);
+      }
     }
-
-    // Mirror key-level updates to Firebase RTDB
-    await Promise.allSettled(
-      savedProducts.map(sp => syncToFirebaseRTDB(`products/${encodeURIComponent(sp.id)}`, sp))
-    );
 
     const reloaded = loadDatabase();
     const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
@@ -2883,16 +2940,23 @@ app.put(["/api/db/products/:id", "/api/d1/products/:id"], async (req, res) => {
     const db = loadDatabase();
     const id = String(req.params.id || "").trim();
     const update = req.body;
-    const idx = db.products.findIndex(p => p.id === id);
-    if (idx < 0) {
-      return res.status(404).json({ success: false, error: "Product not found" });
+    const now = new Date().toISOString();
+
+    let authoritativeList: any[] = db.products;
+    if (CF_API_TOKEN) {
+      const d1Before = await fetchProductsFromD1Authoritative();
+      if (d1Before.ok) {
+        authoritativeList = d1Before.products;
+      }
     }
 
-    const oldProduct = { ...db.products[idx] };
-    const now = new Date().toISOString();
+    const existing = authoritativeList.find((p: any) => p.id === id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: `Product "${id}" not found in database` });
+    }
+
+    const oldProduct = { ...existing };
     const updatedP = { ...oldProduct, ...update, id, updatedAt: now };
-    db.products[idx] = updatedP;
-    saveDatabase(db);
 
     if (CF_API_TOKEN) {
       const d1Result = await syncProductToD1(updatedP);
@@ -2903,6 +2967,21 @@ app.put(["/api/db/products/:id", "/api/d1/products/:id"], async (req, res) => {
           error: `Cloudflare D1 update failed for "${id}": ${d1Result?.error || d1Result?.message || "unknown error"}`
         });
       }
+      const d1After = await fetchProductsFromD1Authoritative();
+      if (!d1After.ok) {
+        return res.status(500).json({
+          success: false,
+          verified: false,
+          error: `Failed to verify product update in Cloudflare D1: ${d1After.error}`
+        });
+      }
+      db.products = d1After.products;
+      saveDatabase(db);
+    } else {
+      const idx = db.products.findIndex(p => p.id === id);
+      if (idx >= 0) db.products[idx] = updatedP;
+      else db.products.unshift(updatedP);
+      saveDatabase(db);
     }
 
     const oldKeys = collectProductR2KeysServer(oldProduct);
@@ -2910,17 +2989,16 @@ app.put(["/api/db/products/:id", "/api/d1/products/:id"], async (req, res) => {
     const replacedKeys = oldKeys.filter(k => !newKeys.has(k));
     const r2Cleanup = await deleteUnreferencedR2Files(replacedKeys, db, db.products);
 
-    await syncToFirebaseRTDB(`products/${encodeURIComponent(id)}`, updatedP).catch(() => {});
-
-    const reloaded = loadDatabase();
-    const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
+    const refreshed = loadDatabase();
+    const persistedProduct = refreshed.products.find((p: any) => p.id === id) || updatedP;
+    const publicCount = refreshed.products.filter(isProductPubliclyVisible).length;
     return res.json({
       success: true,
       verified: true,
-      product: updatedP,
-      products: reloaded.products,
-      count: reloaded.products.length,
-      totalCount: reloaded.products.length,
+      product: persistedProduct,
+      products: refreshed.products,
+      count: refreshed.products.length,
+      totalCount: refreshed.products.length,
       publicCount,
       ...r2Cleanup,
       timestamp: now
@@ -2964,8 +3042,13 @@ const handleServerProductDelete = async (req: express.Request, res: express.Resp
       }
     }
 
-    // Remove from persistent local store + record tombstone
-    db.products = db.products.filter(p => p.id !== id);
+    // Remove from persistent local store + record tombstone (and re-sync from D1 when available)
+    if (CF_API_TOKEN) {
+      const d1After = await fetchProductsFromD1Authoritative();
+      db.products = d1After.ok ? d1After.products : db.products.filter(p => p.id !== id);
+    } else {
+      db.products = db.products.filter(p => p.id !== id);
+    }
     const deletedSet = new Set<string>(Array.isArray(db.deleted_product_ids) ? db.deleted_product_ids : []);
     deletedSet.add(id);
     db.deleted_product_ids = Array.from(deletedSet);
@@ -2984,8 +3067,8 @@ const handleServerProductDelete = async (req: express.Request, res: express.Resp
     // Delete unreferenced R2 files only (never delete shared files)
     const r2Cleanup = await deleteUnreferencedR2Files(candidateR2Keys, reloaded, reloaded.products);
 
-    // Remove exact key from Firebase RTDB so all connected clients sync immediately
-    await deleteFromFirebaseRTDB(`products/${encodeURIComponent(id)}`);
+    // Remove matching entry from legacy Firebase RTDB (both keyed and numeric array-indexed keys)
+    await deleteProductFromFirebaseRTDB(id);
 
     const publicCount = reloaded.products.filter(isProductPubliclyVisible).length;
     return res.json({
@@ -4177,9 +4260,9 @@ const DEFAULT_FREE_TRIAL_SERVER_CONFIG = {
 const CANONICAL_SITE_SERVER = "https://neetmbbsdoctors.site";
 const DEFAULT_SEO_SERVER_CONFIG = {
   gscVerificationCode: "",
-  defaultTitle: "NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes",
-  defaultDescription: "NEET MBBS Doctors is an online NEET preparation platform offering CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice, NEET short notes, PDF study materials and educational resources for NEET aspirants.",
-  defaultOgImage: `${CANONICAL_SITE_SERVER}/logo.svg`,
+  defaultTitle: "NEET MBBS Doctors – Online NEET Preparation & Mock Tests",
+  defaultDescription: "NEET MBBS Doctors offers online NEET CBT mock tests, chapter-wise, subject-wise and full syllabus tests, NEET online courses, NCERT PDF notes, study materials and books.",
+  defaultOgImage: `${CANONICAL_SITE_SERVER}/favicon-512x512.png`,
   pages: {} as Record<string, { title?: string; description?: string; indexable?: boolean }>
 };
 
@@ -4207,8 +4290,14 @@ function getFreeTrialStateServer(db: DatabaseSchema) {
         db.free_trial_config = config;
         saveDatabase(db);
       }
-    } else if (selectedTest.status === "draft" || selectedTest.visibility === "draft" || selectedTest.visibility === "unlisted") {
-      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished or unlisted. Popup automatically disabled.`;
+    } else if (
+      selectedTest.status === "draft" ||
+      selectedTest.visibility === "draft" ||
+      selectedTest.visibility === "unlisted" ||
+      selectedTest.visibility === "hidden" ||
+      selectedTest.isHidden === true
+    ) {
+      warning = `Selected free trial test ("${selectedTest.title}") is currently unpublished, hidden, or unlisted. Popup automatically disabled.`;
       status = "TEST_UNAVAILABLE";
       if (config.enabled || !config.autoDisabled) {
         config.enabled = false;
@@ -4253,7 +4342,7 @@ app.get("/robots.txt", (_req, res) => {
   res.setHeader("Content-Type", "text/plain; charset=utf-8");
   res.setHeader("Cache-Control", "public, max-age=300");
   return res.send(
-    `# Robots.txt for NEET MBBS Doctors (${CANONICAL_SITE_SERVER})\n# Allow public pages and rendering assets; block private, admin, account, and internal API routes.\n\nUser-agent: *\nAllow: /\nAllow: /mock-tests\nAllow: /pdfs\nAllow: /softcopy-pdf\nAllow: /notes\nAllow: /books\nAllow: /categories\nAllow: /neet-pass\nAllow: /course\nAllow: /assets/\nAllow: /favicon.svg\nAllow: /logo.svg\nAllow: /api/r2/file/\n\nDisallow: /admin\nDisallow: /admin/\nDisallow: /login\nDisallow: /signup\nDisallow: /account\nDisallow: /profile\nDisallow: /orders\nDisallow: /my-pdfs\nDisallow: /wishlist\nDisallow: /cart\nDisallow: /checkout\nDisallow: /mock-tests/cbt\nDisallow: /mock-tests/result\nDisallow: /api/db/\nDisallow: /api/free-trial/authorize\nDisallow: /api/free-trial/attempts\nDisallow: /api/parser2/\nDisallow: /api/telegram/\nDisallow: /api/upload\nDisallow: /api/r2/upload\nDisallow: /api/r2/delete\n\nSitemap: ${CANONICAL_SITE_SERVER}/sitemap.xml\n`
+    `# Robots.txt for NEET MBBS Doctors (${CANONICAL_SITE_SERVER})\n# Allow public pages, favicons, brand assets, and rendering resources; block private/admin/API routes.\n\nUser-agent: *\nAllow: /\nAllow: /mock-tests\nAllow: /study-materials\nAllow: /pdf-materials\nAllow: /pdfs\nAllow: /softcopy-pdf\nAllow: /notes\nAllow: /products\nAllow: /books\nAllow: /courses\nAllow: /course\nAllow: /notifications\nAllow: /updates\nAllow: /about\nAllow: /contact\nAllow: /categories\nAllow: /neet-pass\nAllow: /login\nAllow: /assets/\nAllow: /favicon.ico\nAllow: /favicon.svg\nAllow: /favicon-16x16.png\nAllow: /favicon-32x32.png\nAllow: /favicon-48x48.png\nAllow: /favicon-192x192.png\nAllow: /favicon-512x512.png\nAllow: /apple-touch-icon.png\nAllow: /site.webmanifest\nAllow: /logo.svg\nAllow: /api/r2/file/\n\nDisallow: /admin\nDisallow: /admin/\nDisallow: /signup\nDisallow: /account\nDisallow: /profile\nDisallow: /orders\nDisallow: /my-pdfs\nDisallow: /wishlist\nDisallow: /cart\nDisallow: /checkout\nDisallow: /mock-tests/cbt\nDisallow: /mock-tests/result\nDisallow: /api/db/\nDisallow: /api/admin/\nDisallow: /api/payment/\nDisallow: /api/free-trial/authorize\nDisallow: /api/free-trial/attempts\nDisallow: /api/parser2/\nDisallow: /api/telegram/\nDisallow: /api/upload\nDisallow: /api/r2/upload\nDisallow: /api/r2/delete\n\nSitemap: ${CANONICAL_SITE_SERVER}/sitemap.xml\n`
   );
 });
 
@@ -4273,14 +4362,16 @@ app.get("/sitemap.xml", (_req, res) => {
   };
   push("/", today, "daily", "1.0");
   if (isIndexable("mock-tests")) push("/mock-tests", today, "daily", "0.95");
-  if (isIndexable("chapter-wise-tests")) push("/mock-tests?category=chapter_wise", today, "daily", "0.9");
-  if (isIndexable("full-subject-tests")) push("/mock-tests?category=full_subject", today, "weekly", "0.85");
-  if (isIndexable("full-syllabus-tests")) push("/mock-tests?category=full_syllabus", today, "daily", "0.9");
-  if (isIndexable("pdf-materials")) push("/pdfs", today, "daily", "0.9");
-  if (isIndexable("books")) push("/books", today, "daily", "0.9");
-  if (isIndexable("categories")) push("/categories", today, "weekly", "0.85");
-  if (isIndexable("neet-pass")) push("/neet-pass", today, "weekly", "0.8");
-  if (isIndexable("neet-full-course")) push("/course", today, "weekly", "0.85");
+  if (isIndexable("neet-full-course")) push("/courses", today, "weekly", "0.92");
+  if (isIndexable("pdf-materials")) push("/study-materials", today, "daily", "0.92");
+  if (isIndexable("books")) push("/products", today, "daily", "0.9");
+  push("/login", today, "monthly", "0.85");
+  if (isIndexable("about")) push("/about", today, "monthly", "0.85");
+  if (isIndexable("contact")) push("/contact", today, "monthly", "0.8");
+  if (isIndexable("notifications")) push("/notifications", today, "daily", "0.8");
+  if (isIndexable("updates")) push("/updates", today, "daily", "0.8");
+  if (isIndexable("categories")) push("/categories", today, "weekly", "0.75");
+  if (isIndexable("neet-pass")) push("/neet-pass", today, "weekly", "0.75");
   if (isIndexable("mock-tests")) {
     for (const t of db.mock_tests || []) {
       if (!t?.id || /^__(TMP|AUDIT)/i.test(String(t.title || "")) || /^__(tmp|audit)/i.test(String(t.id))) continue;
@@ -4477,8 +4568,17 @@ app.post("/api/free-trial", (req, res) => {
       }
     }
 
-    const allowedFreq = new Set(["every_visit", "once_per_session", "once_per_day"]);
+    const allowedFreq = new Set([
+      "always",
+      "every_visit",
+      "once_per_session",
+      "once_per_day",
+      "twice_per_24h",
+      "once_ever",
+      "custom"
+    ]);
     const allowedPolicy = new Set(["unlimited", "once_per_user", "once_per_day"]);
+    const parsedMaxShows = Math.max(1, Math.min(50, Math.floor(Number(body.maxShowsPer24h) || 3)));
     db.free_trial_config = {
       ...DEFAULT_FREE_TRIAL_SERVER_CONFIG,
       enabled,
@@ -4491,6 +4591,7 @@ app.post("/api/free-trial", (req, res) => {
       bannerObjectPosition: String(body.bannerObjectPosition || "50% 50%").replace(/[^0-9%.\s]/g, "").trim() || "50% 50%",
       durationOverrideMinutes: body.durationOverrideMinutes ? Math.max(5, Math.min(360, Number(body.durationOverrideMinutes))) : null,
       frequency: allowedFreq.has(body.frequency) ? body.frequency : "once_per_session",
+      maxShowsPer24h: parsedMaxShows,
       attemptPolicy: allowedPolicy.has(body.attemptPolicy) ? body.attemptPolicy : "unlimited",
       autoDisabled,
       warning,

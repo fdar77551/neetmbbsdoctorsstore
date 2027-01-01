@@ -105,9 +105,9 @@ export const FormatListingView: React.FC<FormatListingViewProps> = ({
           <span>Back</span>
         </button>
 
-        <h2 className="text-xs font-black text-slate-900 tracking-tight font-['Outfit',sans-serif]">
-          {initialFormat === 'book' ? 'Physical Books' : 'PDF Study Notes'}
-        </h2>
+        <h1 className="text-xs font-black text-slate-900 tracking-tight font-['Outfit',sans-serif]">
+          {initialFormat === 'book' ? 'NEET Physical Books' : 'NEET Study Materials & PDF Notes'}
+        </h1>
 
         <span className="text-[10px] font-extrabold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
           {formatProducts.length}

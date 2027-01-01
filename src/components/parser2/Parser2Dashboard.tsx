@@ -30,8 +30,13 @@ import {
   Upload,
   X,
   Table as TableIcon,
-  Files
+  Files,
+  Eye,
+  EyeOff,
+  Database
 } from 'lucide-react';
+import { AdminD1SqlModal, AdminD1SqlModalState } from '../AdminD1SqlModal';
+import { buildD1BulkDeleteSql, buildD1CountAndIdsSql, buildD1SingleDeleteSql, computeIdCounts } from '../../lib/d1SqlHelper';
 import {
   Parser2Job,
   Parser2JobStatus,
@@ -136,6 +141,9 @@ export const Parser2Dashboard: React.FC = () => {
   const [isLoadingJobData, setIsLoadingJobData] = useState(false);
   const [jobDetailError, setJobDetailError] = useState<string | null>(null);
   const [deleteConfirmJobId, setDeleteConfirmJobId] = useState<string | null>(null);
+  const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+  const [togglingHideJobId, setTogglingHideJobId] = useState<string | null>(null);
+  const [d1SqlModal, setD1SqlModal] = useState<AdminD1SqlModalState | null>(null);
 
   const logEndRef = useRef<HTMLDivElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -443,6 +451,87 @@ export const Parser2Dashboard: React.FC = () => {
     } catch (e: any) {
       triggerToast('Error deleting job: ' + e.message);
     }
+  };
+
+  const isJobHidden = (j: Parser2Job): boolean => j.isHidden === true || j.visibility === 'hidden';
+
+  const handleToggleHideJob = async (job: Parser2Job) => {
+    const nextHidden = !isJobHidden(job);
+    setTogglingHideJobId(job.id);
+    try {
+      const res = await fetch(`/api/parser2/jobs/${encodeURIComponent(job.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminRequestHeaders()
+        },
+        body: JSON.stringify({
+          isHidden: nextHidden,
+          visibility: nextHidden ? 'hidden' : 'public'
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        const updated = data.job || {
+          ...job,
+          isHidden: nextHidden,
+          visibility: nextHidden ? 'hidden' : 'public'
+        };
+        setJobs(prev => prev.map(j => (j.id === job.id ? { ...j, ...updated } : j)));
+        if (selectedJob?.id === job.id) {
+          setSelectedJob({ ...selectedJob, ...updated });
+        }
+        triggerToast(
+          nextHidden
+            ? `"${job.testName}" marked Hidden (safe in database).`
+            : `"${job.testName}" is now Visible.`
+        );
+      } else {
+        triggerToast(`Failed to update visibility: ${data.error || `HTTP ${res.status}`}`);
+      }
+    } catch (e: any) {
+      triggerToast('Error updating job visibility: ' + e.message);
+    } finally {
+      setTogglingHideJobId(null);
+    }
+  };
+
+  const toggleJobSelection = (jobId: string) => {
+    setSelectedJobIds(prev =>
+      prev.includes(jobId) ? prev.filter(id => id !== jobId) : [...prev, jobId]
+    );
+  };
+
+  const handleOpenJobDeleteSql = (job: Parser2Job) => {
+    setD1SqlModal({
+      title: 'D1 Delete SQL (Single Parser Job)',
+      subtitle: job.testName,
+      countLabel: `ID: ${job.id}`,
+      sql: buildD1SingleDeleteSql('parser2_jobs', job.id),
+      dangerNote: 'Running this query in Cloudflare D1 Console permanently deletes this job row from parser2_jobs.'
+    });
+  };
+
+  const handleOpenBulkJobDeleteSql = () => {
+    const validIds = selectedJobIds.filter(id => jobs.some(j => j.id === id));
+    if (validIds.length === 0) return;
+    setD1SqlModal({
+      title: `D1 Bulk Delete SQL (${validIds.length} Parser Job${validIds.length > 1 ? 's' : ''})`,
+      subtitle: 'Selected parser jobs ready for Cloudflare D1 Console',
+      countLabel: `${validIds.length} ID${validIds.length > 1 ? 's' : ''} selected`,
+      sql: buildD1BulkDeleteSql('parser2_jobs', validIds),
+      dangerNote: 'Review the selected IDs carefully before executing this DELETE query in Cloudflare D1.'
+    });
+  };
+
+  const handleOpenJobCountsSql = () => {
+    const counts = computeIdCounts(jobs);
+    setD1SqlModal({
+      title: 'D1 Parser Jobs Count & IDs Query',
+      subtitle: `Current view: ${counts.totalCount} jobs • ${counts.uniqueIdCount} unique IDs`,
+      countLabel: `Jobs: ${counts.totalCount} | Unique IDs: ${counts.uniqueIdCount}`,
+      sql: buildD1CountAndIdsSql('parser2_jobs')
+    });
   };
 
   const handleStartBatchQueue = async (batchId: string) => {
@@ -1052,6 +1141,70 @@ export const Parser2Dashboard: React.FC = () => {
           </div>
         </div>
 
+        {/* D1 Jobs Count, IDs Count & Bulk Delete SQL Bar */}
+        {jobs.length > 0 && (() => {
+          const jobCounts = computeIdCounts(jobs);
+          const hiddenCount = jobs.filter(isJobHidden).length;
+          const validSelected = selectedJobIds.filter(id => jobs.some(j => j.id === id));
+          const allFilteredSelected =
+            filteredJobs.length > 0 && filteredJobs.every(j => validSelected.includes(j.id));
+          return (
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                <span className="px-2 py-0.5 rounded-lg bg-white border border-slate-200 text-slate-800">
+                  Jobs: <span className="text-blue-700 font-black">{jobCounts.totalCount}</span>
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-white border border-slate-200 text-slate-800">
+                  IDs Count: <span className="text-indigo-700 font-black">{jobCounts.uniqueIdCount}</span>
+                </span>
+                {hiddenCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
+                    Hidden: <span className="font-black">{hiddenCount}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleOpenJobCountsSql}
+                  className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer transition"
+                  title="View D1 count and IDs SQL query"
+                >
+                  <Terminal className="w-3 h-3 text-slate-600" />
+                  <span>Count / IDs SQL</span>
+                </button>
+                {filteredJobs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (allFilteredSelected) {
+                        const s = new Set(filteredJobs.map(j => j.id));
+                        setSelectedJobIds(prev => prev.filter(id => !s.has(id)));
+                      } else {
+                        setSelectedJobIds(prev => Array.from(new Set([...prev, ...filteredJobs.map(j => j.id)])));
+                      }
+                    }}
+                    className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[10.5px] font-bold cursor-pointer transition"
+                  >
+                    {allFilteredSelected ? 'Clear Selection' : 'Select All'}
+                  </button>
+                )}
+                {validSelected.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleOpenBulkJobDeleteSql}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10.5px] font-black flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <Database className="w-3 h-3 text-emerald-400" />
+                    <span>Copy Delete SQL ({validSelected.length})</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {filteredJobs.length === 0 ? (
           <div className="p-6 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
             {apiError
@@ -1075,38 +1228,62 @@ export const Parser2Dashboard: React.FC = () => {
                     : 0;
                 const needsSyncRepair = Boolean(j.publishedTestId) && (savedCount === 0 || j.savedVerified === false);
 
+                const hidden = isJobHidden(j);
+                const checked = selectedJobIds.includes(j.id);
+
                 return (
                   <div
                     key={j.id}
                     onClick={() => handleSelectJob(j.id, true)}
                     className={`p-2.5 sm:p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-1.5 ${
-                      isSelected
+                      hidden
+                        ? 'bg-slate-50/90 border-dashed border-amber-300 opacity-85'
+                        : checked
+                        ? 'bg-blue-50/40 border-blue-500'
+                        : isSelected
                         ? 'bg-blue-50/60 border-blue-600 ring-1 ring-blue-600 shadow-xs'
                         : 'bg-slate-50/40 border-slate-200 hover:border-blue-300'
                     }`}
                   >
                     <div className="space-y-0.5">
                       <div className="flex items-start justify-between gap-2">
-                        <span className="text-xs font-black text-slate-900 line-clamp-1">
-                          {j.testName}
-                        </span>
-                        <span
-                          className={`text-[9.5px] font-extrabold uppercase px-2 py-0.5 rounded-full shrink-0 border ${
-                            active
-                              ? 'bg-amber-100 text-amber-800 border-amber-300'
-                              : j.status === 'published'
-                              ? 'bg-purple-100 text-purple-800 border-purple-300'
-                              : j.status === 'completed'
-                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                              : j.status === 'review_required'
-                              ? 'bg-orange-100 text-orange-800 border-orange-300'
-                              : j.status === 'failed' || j.status === 'stalled' || j.status === 'dead_letter'
-                              ? 'bg-rose-100 text-rose-800 border-rose-300'
-                              : 'bg-slate-200 text-slate-700 border-slate-300'
-                          }`}
-                        >
-                          {j.status.replace(/_/g, ' ')}
-                        </span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onClick={e => e.stopPropagation()}
+                            onChange={() => toggleJobSelection(j.id)}
+                            className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                            aria-label={`Select ${j.testName} for bulk D1 SQL`}
+                          />
+                          <span className="text-xs font-black text-slate-900 line-clamp-1">
+                            {j.testName}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {hidden && (
+                            <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                              Hidden
+                            </span>
+                          )}
+                          <span
+                            className={`text-[9.5px] font-extrabold uppercase px-2 py-0.5 rounded-full shrink-0 border ${
+                              active
+                                ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                : j.status === 'published'
+                                ? 'bg-purple-100 text-purple-800 border-purple-300'
+                                : j.status === 'completed'
+                                ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                : j.status === 'review_required'
+                                ? 'bg-orange-100 text-orange-800 border-orange-300'
+                                : j.status === 'failed' || j.status === 'stalled' || j.status === 'dead_letter'
+                                ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                : 'bg-slate-200 text-slate-700 border-slate-300'
+                            }`}
+                          >
+                            {j.status.replace(/_/g, ' ')}
+                          </span>
+                        </div>
                       </div>
 
                       <div className="text-[10.5px] text-slate-500 truncate flex items-center gap-1.5">
@@ -1159,22 +1336,50 @@ export const Parser2Dashboard: React.FC = () => {
                         </div>
                       )}
 
-                      <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                      <div className="flex items-center justify-between gap-1.5 text-[10px] text-slate-400">
                         <span className="truncate">{new Date(j.createdAt).toLocaleString()}</span>
-                        {needsSyncRepair ? (
+                        <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+                          {needsSyncRepair ? (
+                            <button
+                              type="button"
+                              onClick={() => handleRepairPublication(j.id)}
+                              className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-extrabold text-[10px] cursor-pointer shrink-0"
+                            >
+                              Repair Sync
+                            </button>
+                          ) : j.publishedTestId ? (
+                            <span className="font-bold text-purple-700 shrink-0 mr-1">Published</span>
+                          ) : null}
                           <button
                             type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              handleRepairPublication(j.id);
-                            }}
-                            className="px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 font-extrabold text-[10px] cursor-pointer shrink-0"
+                            onClick={() => handleOpenJobDeleteSql(j)}
+                            className="p-1 rounded hover:bg-slate-200 text-slate-500 hover:text-slate-900 cursor-pointer"
+                            title="View D1 Delete SQL"
                           >
-                            Repair Sync
+                            <Terminal className="w-3 h-3" />
                           </button>
-                        ) : j.publishedTestId ? (
-                          <span className="font-bold text-purple-700 shrink-0">Published</span>
-                        ) : null}
+                          <button
+                            type="button"
+                            disabled={togglingHideJobId === j.id}
+                            onClick={() => handleToggleHideJob(j)}
+                            className={`p-1 rounded cursor-pointer disabled:opacity-50 ${
+                              hidden
+                                ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                                : 'text-amber-700 hover:bg-amber-100'
+                            }`}
+                            title={hidden ? 'Unhide Job' : 'Hide Job'}
+                          >
+                            {hidden ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteConfirmJobId(j.id)}
+                            className="p-1 rounded hover:bg-rose-100 text-slate-400 hover:text-rose-600 cursor-pointer"
+                            title="Delete Job"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -1369,6 +1574,31 @@ export const Parser2Dashboard: React.FC = () => {
                     </button>
                   </>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => handleOpenJobDeleteSql(selectedJob)}
+                  className="min-h-[40px] px-2.5 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition cursor-pointer flex items-center gap-1"
+                  title="View D1 Delete SQL"
+                >
+                  <Terminal className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Delete SQL</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={togglingHideJobId === selectedJob.id}
+                  onClick={() => handleToggleHideJob(selectedJob)}
+                  className={`min-h-[40px] px-2.5 py-1.5 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-1 disabled:opacity-50 ${
+                    isJobHidden(selectedJob)
+                      ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200'
+                      : 'text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200'
+                  }`}
+                  title={isJobHidden(selectedJob) ? 'Unhide Job' : 'Hide Job'}
+                >
+                  {isJobHidden(selectedJob) ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  <span>{isJobHidden(selectedJob) ? 'Unhide' : 'Hide'}</span>
+                </button>
 
                 <button
                   type="button"
@@ -2673,6 +2903,7 @@ export const Parser2Dashboard: React.FC = () => {
           </div>
         </div>
       )}
+      <AdminD1SqlModal state={d1SqlModal} onClose={() => setD1SqlModal(null)} />
     </div>
   );
 };

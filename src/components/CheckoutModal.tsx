@@ -42,6 +42,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const [emailInput, setEmailInput] = useState(userEmail || '');
   const hasBooks = items.some(i => i.product.type === 'book');
+  const codBlockedBooks = items.filter(i => i.product.type === 'book' && i.product.codAvailable === false);
+  const allBooksAllowCod = hasBooks && codBlockedBooks.length === 0;
   const hasOnlyPdfs = items.every(i => i.product.type === 'pdf');
   // Default to Online (Razorpay) as requested
   const [paymentMethod, setPaymentMethod] = useState<'online' | 'cod'>('online');
@@ -100,12 +102,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     } catch {}
   };
 
-  // Auto-switch payment method to online if cart has only PDFs
+  // Auto-switch payment method to online if cart has only PDFs or any book disables COD
   useEffect(() => {
-    if (!hasBooks) {
+    if (!allBooksAllowCod) {
       setPaymentMethod('online');
     }
-  }, [hasBooks, items]);
+  }, [allBooksAllowCod, items]);
 
   // Verify backend Razorpay configuration honestly before advertising Online Payment as ready
   useEffect(() => {
@@ -116,7 +118,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         if (!active) return;
         const ok = Boolean(data?.razorpayConfigured && data?.razorpayMode !== 'unconfigured');
         setOnlineGatewayStatus(ok ? 'ready' : 'unavailable');
-        if (!ok && hasBooks) {
+        if (!ok && allBooksAllowCod) {
           setPaymentMethod('cod');
         }
       })
@@ -127,7 +129,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     return () => {
       active = false;
     };
-  }, [hasBooks]);
+  }, [allBooksAllowCod]);
 
   // Sync user profile email & name if changed
   useEffect(() => {
@@ -481,6 +483,11 @@ Best wishes for your NEET UG Preparation! 🩺✨`
       setErrorMessage('Cash on Delivery is only available for Physical Books. Digital PDFs require Online Payment for instant access.');
       return;
     }
+    if (!allBooksAllowCod) {
+      setPaymentMethod('online');
+      setErrorMessage('Cash on Delivery is disabled for one or more physical books in your cart. Please complete payment online.');
+      return;
+    }
 
     if (!validateAddress()) return;
 
@@ -670,7 +677,9 @@ Best wishes for your NEET UG Preparation! 🩺✨`
         const isConfigIssue = errCode === 'RAZORPAY_NOT_CONFIGURED' || errCode === 'RAZORPAY_AUTH_FAILED' || createRes.status === 401;
         setErrorMessage(
           isConfigIssue
-            ? 'Online payment is temporarily unavailable because the gateway credentials need attention. Your cart and address are safely saved — please try again shortly or use Cash on Delivery for physical books.'
+            ? allBooksAllowCod
+              ? 'Online payment is temporarily unavailable because the gateway credentials need attention. Your cart and address are safely saved — please try again shortly or use Cash on Delivery for physical books.'
+              : 'Online payment is temporarily unavailable because the gateway credentials need attention. Your cart and address are safely saved — please try again shortly.'
             : 'Unable to start Razorpay checkout right now. Your cart and details are safely saved — please tap Retry Payment.'
         );
         reportPaymentFailure({
@@ -1597,14 +1606,14 @@ Best wishes for your NEET UG Preparation! 🩺✨`
                   </p>
                   {onlineGatewayStatus === 'unavailable' && (
                     <p className="text-[10px] text-amber-700 font-bold leading-tight pt-0.5">
-                      Online payment is currently unavailable while gateway setup finishes.{hasBooks ? ' Please select Cash on Delivery below.' : ''}
+                      Online payment is currently unavailable while gateway setup finishes.{allBooksAllowCod ? ' Please select Cash on Delivery below.' : ''}
                     </p>
                   )}
                 </div>
               </label>
 
-              {/* Cash On Delivery (COD) Option - SECOND, ONLY for Physical Books */}
-              {hasBooks ? (
+              {/* Cash On Delivery (COD) Option - SECOND, ONLY for Physical Books with COD enabled */}
+              {allBooksAllowCod ? (
                 <label 
                   onClick={() => setPaymentMethod('cod')}
                   className={`flex items-start gap-3 p-3 rounded-xl border-2 transition cursor-pointer ${
@@ -1636,6 +1645,18 @@ Best wishes for your NEET UG Preparation! 🩺✨`
                     </p>
                   </div>
                 </label>
+              ) : hasBooks ? (
+                <div className="p-3 rounded-xl border border-rose-200 bg-rose-50/70 text-rose-900 space-y-1">
+                  <div className="flex items-center gap-1.5 font-bold text-xs">
+                    <Banknote className="w-4 h-4 text-rose-600" />
+                    <span>Cash on Delivery Not Available</span>
+                  </div>
+                  <p className="text-[10px] text-rose-800 leading-relaxed">
+                    Prepaid only — Cash on Delivery is disabled for one or more books in your cart
+                    {codBlockedBooks.length > 0 ? ` (${codBlockedBooks.map(b => b.product.title).join(', ')})` : ''}.
+                    Please pay online to place your order.
+                  </p>
+                </div>
               ) : (
                 <div className="p-3 rounded-xl border border-amber-200 bg-amber-50/70 text-amber-900 space-y-1">
                   <div className="flex items-center gap-1.5 font-bold text-xs">

@@ -8,13 +8,15 @@ interface NewsletterFooterProps {
 
 const DIRECTORY_LINKS = [
   { label: 'Home', href: '/' },
-  { label: 'CBT Mock Tests', href: '/mock-tests' },
-  { label: 'PDF Study Materials', href: '/pdf-materials' },
-  { label: 'Physical Products', href: '/products' },
+  { label: 'Mock Tests', href: '/mock-tests' },
   { label: 'Courses', href: '/courses' },
+  { label: 'Study Materials & PDFs', href: '/study-materials' },
+  { label: 'Physical Books', href: '/products' },
   { label: 'Login', href: '/login' },
-  { label: 'Chapter-wise Tests', href: '/mock-tests?category=chapter_wise' },
-  { label: 'Full Syllabus Tests', href: '/mock-tests?category=full_syllabus' }
+  { label: 'About Us', href: '/about' },
+  { label: 'Contact Us', href: '/contact' },
+  { label: 'Notifications', href: '/notifications' },
+  { label: 'Latest Updates', href: '/updates' }
 ];
 
 export const NewsletterFooter: React.FC<NewsletterFooterProps> = ({ onNavigateLink }) => {
@@ -37,7 +39,7 @@ export const NewsletterFooter: React.FC<NewsletterFooterProps> = ({ onNavigateLi
               NEET MBBS Doctors
             </div>
             <p className="text-xs text-slate-500 leading-relaxed">
-              Online NEET UG preparation platform offering CBT mock tests, chapter-wise practice, full syllabus test series, NCERT short notes, PDF study materials, and physical books.
+              Dedicated NEET UG preparation platform featuring NEET CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based NEET study materials and PDF notes, NEET Class 11 courses, NEET Class 12 courses, and printed books.
             </p>
           </div>
 

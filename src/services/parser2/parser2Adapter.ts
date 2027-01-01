@@ -58,7 +58,7 @@ export interface PublicationVerificationSummary {
   incompleteExcludedCount: number;
   categoryIds: string[];
   categoryNames: string[];
-  visibility: 'public' | 'unlisted' | 'draft';
+  visibility: 'public' | 'unlisted' | 'draft' | 'hidden';
   status: 'draft' | 'published';
   isStandalone: boolean;
   dbSynced: boolean;
@@ -612,7 +612,7 @@ export async function repairPublishedParser2Test(params: {
     repairedFields.push('categoryIds');
   }
 
-  const visibility: 'public' | 'unlisted' | 'draft' =
+  const visibility: 'public' | 'unlisted' | 'draft' | 'hidden' =
     existingTest.visibility === 'draft' ? 'public' : existingTest.visibility || 'public';
   if (existingTest.visibility !== visibility) repairedFields.push('visibility');
 

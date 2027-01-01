@@ -18,9 +18,9 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
   home: {
     key: 'home',
     label: 'Home',
-    title: 'NEET MBBS Doctors – NEET CBT Mock Tests, Study Materials & Short Notes',
+    title: 'NEET MBBS Doctors – Online NEET Preparation & Mock Tests',
     description:
-      'NEET MBBS Doctors provides NEET aspirants with online CBT mock tests, chapter-wise tests, full syllabus tests, NCERT-based practice questions, NEET short notes, PDF study materials, books and online preparation resources.',
+      'NEET MBBS Doctors offers online NEET CBT mock tests, chapter-wise, subject-wise and full syllabus tests, NEET online courses, NCERT PDF notes, study materials and books.',
     path: '/',
     breadcrumbName: 'Home',
     editable: true
@@ -28,9 +28,9 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
   'mock-tests': {
     key: 'mock-tests',
     label: 'Mock Tests',
-    title: 'NEET CBT Mock Tests – Online NEET Practice Tests | NEET MBBS Doctors',
+    title: 'NEET Mock Tests – Chapter-wise, Subject-wise & Full Syllabus',
     description:
-      'Attempt realistic NTA-pattern NEET UG CBT mock tests online with a live timer, question palette, negative marking, and instant score analysis.',
+      'Attempt NTA-pattern NEET CBT mock tests online: chapter-wise, subject-wise, and full syllabus tests with live timer and instant score analysis.',
     path: '/mock-tests',
     breadcrumbName: 'Mock Tests',
     editable: true
@@ -65,32 +65,82 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
     breadcrumbName: 'Full Syllabus Tests',
     editable: true
   },
+  'study-materials': {
+    key: 'pdf-materials',
+    label: 'Study Materials & PDFs',
+    title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
+    description:
+      'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+    path: '/study-materials',
+    breadcrumbName: 'Study Materials & PDFs',
+    editable: true
+  },
   'pdf-materials': {
     key: 'pdf-materials',
-    label: 'PDF Materials & Short Notes',
-    title: 'NEET PDF Study Materials & Short Notes – NEET MBBS Doctors',
+    label: 'Study Materials & PDFs',
+    title: 'NEET Study Materials, Books & PDFs – NEET MBBS Doctors',
     description:
-      'Access concise NEET short notes, NCERT-based PDF study materials, formula sheets, and solved previous year papers for fast revision.',
-    path: '/pdf-materials',
-    breadcrumbName: 'PDF Study Materials',
+      'Download concise NEET study materials, PDF notes, NCERT short notes, formula sheets, and revision resources from NEET MBBS Doctors.',
+    path: '/study-materials',
+    breadcrumbName: 'Study Materials & PDFs',
     editable: true
   },
   books: {
     key: 'books',
-    label: 'Physical Products & Books',
-    title: 'NEET Books & Physical Products – NEET MBBS Doctors',
+    label: 'Physical Books',
+    title: 'NEET Books & Printed Study Materials – NEET MBBS Doctors',
     description:
-      'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials curated for medical entrance aspirants.',
+      'Browse NCERT-aligned NEET UG printed books, question banks, and physical study materials from NEET MBBS Doctors.',
     path: '/products',
-    breadcrumbName: 'Physical Products',
+    breadcrumbName: 'Physical Books',
+    editable: true
+  },
+  about: {
+    key: 'about',
+    label: 'About Us',
+    title: 'About Us – NEET MBBS Doctors',
+    description:
+      'Learn about NEET MBBS Doctors, our mission, and our NCERT-aligned NEET mock tests, online courses, PDF study materials, and printed books.',
+    path: '/about',
+    breadcrumbName: 'About Us',
+    editable: true
+  },
+  notifications: {
+    key: 'notifications',
+    label: 'Notifications',
+    title: 'Notifications & Announcements – NEET MBBS Doctors',
+    description:
+      'Latest announcements, new NEET CBT mock test releases, special offers, and important platform notices from NEET MBBS Doctors.',
+    path: '/notifications',
+    breadcrumbName: 'Notifications',
+    editable: true
+  },
+  updates: {
+    key: 'updates',
+    label: 'Latest Updates',
+    title: 'Latest Updates & Notices – NEET MBBS Doctors',
+    description:
+      'Stay updated with recently published NEET mock tests, newly added PDF notes, books, and important exam preparation updates.',
+    path: '/updates',
+    breadcrumbName: 'Latest Updates',
+    editable: true
+  },
+  contact: {
+    key: 'contact',
+    label: 'Contact Us',
+    title: 'Contact NEET MBBS Doctors',
+    description:
+      'Contact the NEET MBBS Doctors support team for help with mock tests, courses, PDF downloads, book orders, payments, or account questions.',
+    path: '/contact',
+    breadcrumbName: 'Contact Us',
     editable: true
   },
   categories: {
     key: 'categories',
     label: 'Categories & Test Series',
-    title: 'NEET Study Resources & Test Categories',
+    title: 'NEET Study Resources & Test Categories – NEET MBBS Doctors',
     description:
-      'Explore organized NEET UG preparation categories including chapter-wise tests, full subject tests, full syllabus mocks, books, and PDF notes.',
+      'Explore organized NEET UG preparation categories including chapter-wise tests, subject-wise tests, full syllabus mocks, books, and PDF notes.',
     path: '/categories',
     breadcrumbName: 'Categories',
     editable: true
@@ -98,7 +148,7 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
   'neet-pass': {
     key: 'neet-pass',
     label: 'Digital Study Pass',
-    title: 'NEET Study Resources & Test Categories',
+    title: 'NEET Study Pass & Digital Notes – NEET MBBS Doctors',
     description:
       'Explore downloadable NEET PDF study resources, high-yield NCERT short notes, and organized revision materials on NEET MBBS Doctors.',
     path: '/neet-pass',
@@ -108,20 +158,22 @@ export const ROUTE_META_MAP: Record<string, RouteSeoMeta> = {
   'neet-full-course': {
     key: 'neet-full-course',
     label: 'Courses',
-    title: 'NEET Class 11 & 12 Courses – NEET MBBS Doctors',
+    title: 'NEET Online Courses – NEET MBBS Doctors',
     description:
-      'Structured Class 11 and Class 12 NEET UG study notes, formula sheets, and guided preparation courses designed for medical aspirants.',
+      'Explore structured Class 11 and Class 12 NEET online courses with chapter-wise notes, formula sheets, and guided preparation on NEET MBBS Doctors.',
     path: '/courses',
     breadcrumbName: 'Courses',
     editable: true
   },
   login: {
     key: 'login',
-    label: 'Student Login',
+    label: 'Login',
     title: 'Student Login – NEET MBBS Doctors',
-    description: 'Sign in to your NEET MBBS Doctors student account to access mock tests, scores, and downloads.',
+    description:
+      'Sign in to your NEET MBBS Doctors student account to access mock tests, online courses, scorecards, and PDF downloads.',
     path: '/login',
-    robots: 'noindex, nofollow'
+    breadcrumbName: 'Login',
+    robots: 'index, follow'
   },
   pdfs: {
     key: 'my-pdfs',
@@ -194,10 +246,14 @@ export const SEO_EDITABLE_PAGES: RouteSeoMeta[] = [
   ROUTE_META_MAP['chapter-wise-tests'],
   ROUTE_META_MAP['full-subject-tests'],
   ROUTE_META_MAP['full-syllabus-tests'],
-  ROUTE_META_MAP['pdf-materials'],
+  ROUTE_META_MAP['study-materials'],
   ROUTE_META_MAP['books'],
   ROUTE_META_MAP['categories'],
-  ROUTE_META_MAP['neet-full-course']
+  ROUTE_META_MAP['neet-full-course'],
+  ROUTE_META_MAP['about'],
+  ROUTE_META_MAP['notifications'],
+  ROUTE_META_MAP['updates'],
+  ROUTE_META_MAP['contact']
 ];
 
 function upsertMeta(selector: string, attrs: Record<string, string>) {
@@ -399,8 +455,8 @@ export function updateProductSeo(product: Product, seoConfig?: SeoConfig | null)
       {
         '@type': 'ListItem',
         position: 2,
-        name: product.type === 'pdf' ? 'PDF Materials' : 'Physical Books',
-        item: `${CANONICAL_SITE_ORIGIN}${product.type === 'pdf' ? '/pdfs' : '/books'}`
+        name: product.type === 'pdf' ? 'Digital Study Materials' : 'Physical Products',
+        item: `${CANONICAL_SITE_ORIGIN}${product.type === 'pdf' ? '/study-materials' : '/products'}`
       },
       { '@type': 'ListItem', position: 3, name: product.title, item: canonicalUrl }
     ]

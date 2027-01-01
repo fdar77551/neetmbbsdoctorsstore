@@ -909,6 +909,26 @@ parser2Router.post('/jobs/:jobId/retry-stage', async (req, res) => {
   }
 });
 
+parser2Router.patch('/jobs/:jobId', async (req, res) => {
+  if (!requireAdminIfIdentified(req, res)) return;
+  try {
+    const { jobId } = req.params;
+    const job = await getParser2JobById(jobId);
+    if (!job) return res.status(404).json({ success: false, error: 'Job not found.' });
+    const isHidden = Boolean(req.body?.isHidden);
+    const updatedJob = {
+      ...job,
+      isHidden,
+      visibility: (isHidden ? 'hidden' : 'public') as 'hidden' | 'public',
+      updatedAt: new Date().toISOString()
+    };
+    await saveParser2Job(updatedJob);
+    return res.json({ success: true, job: updatedJob });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 parser2Router.delete('/jobs/:jobId', async (req, res) => {
   if (!requireAdminIfIdentified(req, res)) return;
   try {

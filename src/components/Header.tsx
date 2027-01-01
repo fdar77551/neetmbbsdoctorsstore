@@ -27,6 +27,7 @@ interface HeaderProps {
   isHomeView?: boolean;
   currentScreen?: string;
   onNavigate?: (screen: any) => void;
+  onNavigateLink?: (href: string) => void;
   hideDigitalPassSection?: boolean;
 }
 
@@ -43,9 +44,17 @@ export const Header: React.FC<HeaderProps> = ({
   onSelectFormat,
   currentScreen = 'home',
   onNavigate,
+  onNavigateLink,
   hideDigitalPassSection = false
 }) => {
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+
+  const handleNavAnchor = (e: React.MouseEvent<HTMLAnchorElement>, href: string, fallback?: () => void) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    if (onNavigateLink) onNavigateLink(href);
+    else if (fallback) fallback();
+  };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,8 +68,9 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Top Branding & Main Navigation Bar */}
       <div className="px-3 sm:px-6 py-1.5 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-4 bg-white/95">
         {/* Brand Identity with Logo + Verified Badge + Subtitle */}
-        <div 
-          onClick={() => onNavigate && onNavigate('home')} 
+        <a 
+          href="/"
+          onClick={(e) => handleNavAnchor(e, '/', () => onNavigate && onNavigate('home'))} 
           className="flex items-center gap-1.5 sm:gap-2.5 cursor-pointer select-none group"
         >
           <div className="relative">
@@ -87,26 +97,26 @@ export const Header: React.FC<HeaderProps> = ({
               DREAM • STUDY • BECOME A DOCTOR
             </span>
           </div>
-        </div>
+        </a>
 
-        {/* Center Desktop Navigation Links */}
-        <nav className="hidden md:flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => onNavigate && onNavigate('home')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+        {/* Center Desktop Navigation Links (Real crawlable anchors) */}
+        <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-0.5 lg:gap-1">
+          <a
+            href="/"
+            onClick={(e) => handleNavAnchor(e, '/', () => onNavigate && onNavigate('home'))}
+            className={`px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
               currentScreen === 'home' 
                 ? 'bg-sky-50 text-sky-700' 
                 : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
             }`}
           >
             Home
-          </button>
+          </a>
 
-          <button
-            type="button"
-            onClick={() => onNavigate && onNavigate('mock-tests')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+          <a
+            href="/mock-tests"
+            onClick={(e) => handleNavAnchor(e, '/mock-tests', () => onNavigate && onNavigate('mock-tests'))}
+            className={`flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
               currentScreen === 'mock-tests' 
                 ? 'bg-blue-600 text-white shadow-2xs' 
                 : 'text-slate-700 hover:text-blue-600 hover:bg-blue-50/60'
@@ -116,38 +126,74 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="bg-gradient-to-r from-amber-500 to-rose-500 text-white text-[8px] font-black px-1.5 py-0.2 rounded-full uppercase shadow-2xs">
               CBT
             </span>
-          </button>
+          </a>
 
-          <button
-            type="button"
-            onClick={() => {
+          <a
+            href="/courses"
+            onClick={(e) => handleNavAnchor(e, '/courses', () => onNavigate && onNavigate('neet-full-course'))}
+            className={`px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              currentScreen === 'neet-full-course'
+                ? 'bg-sky-50 text-sky-700'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            Courses
+          </a>
+
+          <a
+            href="/products"
+            onClick={(e) => handleNavAnchor(e, '/products', () => {
               if (onSelectFormat) onSelectFormat('book');
               else if (onNavigate) onNavigate('format-listing');
-            }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
+            })}
+            className="px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
           >
-            Physical Books
-          </button>
+            Books
+          </a>
 
-          <button
-            type="button"
-            onClick={() => {
+          <a
+            href="/study-materials"
+            onClick={(e) => handleNavAnchor(e, '/study-materials', () => {
               if (onSelectFormat) onSelectFormat('pdf');
               else if (onNavigate) onNavigate('format-listing');
-            }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
+            })}
+            className="px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
           >
             PDF Notes
-          </button>
+          </a>
+
+          <a
+            href="/about"
+            onClick={(e) => handleNavAnchor(e, '/about', () => onNavigate && onNavigate('about'))}
+            className={`px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              currentScreen === 'about'
+                ? 'bg-sky-50 text-sky-700'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            About
+          </a>
+
+          <a
+            href="/contact"
+            onClick={(e) => handleNavAnchor(e, '/contact', () => onNavigate && onNavigate('contact'))}
+            className={`px-2.5 lg:px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              currentScreen === 'contact'
+                ? 'bg-sky-50 text-sky-700'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+            }`}
+          >
+            Contact
+          </a>
 
           {!hideDigitalPassSection && (
-            <button
-              type="button"
-              onClick={() => onNavigate && onNavigate('neet-pass')}
-              className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
+            <a
+              href="/neet-pass"
+              onClick={(e) => handleNavAnchor(e, '/neet-pass', () => onNavigate && onNavigate('neet-pass'))}
+              className="hidden xl:inline-flex px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-50 transition cursor-pointer"
             >
               NEET Pass
-            </button>
+            </a>
           )}
         </nav>
 
@@ -214,10 +260,10 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {/* 4. Login / Account */}
-          <button
-            type="button"
+          <a
+            href={userEmail ? '/account' : '/login'}
             id="header-user-btn"
-            onClick={onOpenAuth}
+            onClick={(e) => handleNavAnchor(e, userEmail ? '/account' : '/login', onOpenAuth)}
             className="flex sm:flex-col items-center justify-center p-1.5 sm:px-1.5 rounded-xl text-slate-700 hover:text-blue-600 hover:bg-slate-50 transition cursor-pointer"
             title={userEmail ? `Account: ${userEmail}` : 'Login / Sign In'}
           >
@@ -227,7 +273,7 @@ export const Header: React.FC<HeaderProps> = ({
             <span className="hidden sm:inline-block text-[8.5px] font-bold text-slate-600 mt-0.5 leading-none">
               {userEmail ? 'Account' : 'Login'}
             </span>
-          </button>
+          </a>
         </div>
       </div>
 

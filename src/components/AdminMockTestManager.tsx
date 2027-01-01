@@ -51,8 +51,13 @@ import {
   AlertTriangle,
   FlaskConical,
   Dna,
-  Atom
+  Atom,
+  EyeOff,
+  Terminal,
+  Database
 } from 'lucide-react';
+import { AdminD1SqlModal, AdminD1SqlModalState } from './AdminD1SqlModal';
+import { buildD1BulkDeleteSql, buildD1CountAndIdsSql, buildD1SingleDeleteSql, computeIdCounts } from '../lib/d1SqlHelper';
 import { 
   MockTest, 
   MockQuestion, 
@@ -261,6 +266,8 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
     return () => window.removeEventListener('neetmbbs_test_categories_updated', onCatUpdate);
   }, []);
   const [deleteConfirmTest, setDeleteConfirmTest] = useState<MockTest | null>(null);
+  const [selectedTestIds, setSelectedTestIds] = useState<string[]>([]);
+  const [d1SqlModal, setD1SqlModal] = useState<AdminD1SqlModalState | null>(null);
   const [deleteConfirmQuestion, setDeleteConfirmQuestion] = useState<MockQuestion | null>(null);
   const [quickDeleteConfirmQ, setQuickDeleteConfirmQ] = useState<MockQuestion | null>(null);
   const [selectedQuestionNums, setSelectedQuestionNums] = useState<number[]>([]);
@@ -1141,6 +1148,75 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
     handleSaveTestsList(updated);
     if (selectedTest?.id === test.id) setSelectedTest({ ...selectedTest, status: nextStatus });
     triggerToast(nextStatus === 'published' ? `✓ "${test.title}" is now Published Live!` : `"${test.title}" moved to Drafts.`);
+  };
+
+  const isMockTestHidden = (test: MockTest): boolean => {
+    return test.isHidden === true || test.visibility === 'hidden';
+  };
+
+  const handleToggleHideTest = (test: MockTest) => {
+    const nextHidden = !isMockTestHidden(test);
+    const updated = tests.map(t =>
+      t.id === test.id
+        ? ({
+            ...t,
+            isHidden: nextHidden,
+            visibility: nextHidden ? 'hidden' : 'public',
+            updatedAt: new Date().toISOString()
+          } as MockTest)
+        : t
+    );
+    handleSaveTestsList(updated);
+    if (selectedTest?.id === test.id) {
+      setSelectedTest({
+        ...selectedTest,
+        isHidden: nextHidden,
+        visibility: nextHidden ? 'hidden' : 'public'
+      });
+    }
+    triggerToast(
+      nextHidden
+        ? `"${test.title}" is now HIDDEN from students (safe in database).`
+        : `✓ "${test.title}" is now VISIBLE to students.`
+    );
+  };
+
+  const toggleTestSelection = (testId: string) => {
+    setSelectedTestIds(prev =>
+      prev.includes(testId) ? prev.filter(id => id !== testId) : [...prev, testId]
+    );
+  };
+
+  const handleOpenTestDeleteSql = (test: MockTest) => {
+    setD1SqlModal({
+      title: 'D1 Delete SQL (Single Mock Test)',
+      subtitle: test.title,
+      countLabel: `ID: ${test.id}`,
+      sql: buildD1SingleDeleteSql('mock_tests', test.id),
+      dangerNote: 'Running this query in Cloudflare D1 Console permanently deletes this test row from mock_tests.'
+    });
+  };
+
+  const handleOpenBulkTestDeleteSql = () => {
+    const validIds = selectedTestIds.filter(id => tests.some(t => t.id === id));
+    if (validIds.length === 0) return;
+    setD1SqlModal({
+      title: `D1 Bulk Delete SQL (${validIds.length} Mock Test${validIds.length > 1 ? 's' : ''})`,
+      subtitle: 'Selected mock tests ready for Cloudflare D1 Console',
+      countLabel: `${validIds.length} ID${validIds.length > 1 ? 's' : ''} selected`,
+      sql: buildD1BulkDeleteSql('mock_tests', validIds),
+      dangerNote: 'Review the selected IDs carefully before executing this DELETE query in Cloudflare D1.'
+    });
+  };
+
+  const handleOpenTestCountsSql = () => {
+    const counts = computeIdCounts(tests);
+    setD1SqlModal({
+      title: 'D1 Mock Tests Count & IDs Query',
+      subtitle: `Current view: ${counts.totalCount} tests • ${counts.uniqueIdCount} unique IDs`,
+      countLabel: `Tests: ${counts.totalCount} | Unique IDs: ${counts.uniqueIdCount}`,
+      sql: buildD1CountAndIdsSql('mock_tests')
+    });
   };
 
   // Toggle Free / Premium (Paid) status
@@ -4526,6 +4602,73 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
             {/* ============================================================== */}
             {/* 3. ADMIN TEST LISTING VIEW: STRUCTURED TEST CARDS */}
             {/* ============================================================== */}
+            {tests.length > 0 && (() => {
+              const testCounts = computeIdCounts(tests);
+              const hiddenCount = tests.filter(isMockTestHidden).length;
+              const validSelected = selectedTestIds.filter(id => tests.some(t => t.id === id));
+              const allFilteredSelected =
+                filteredTests.length > 0 && filteredTests.every(t => validSelected.includes(t.id));
+              return (
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-800">
+                      Tests: <span className="text-blue-700 font-black">{testCounts.totalCount}</span>
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-800">
+                      IDs Count: <span className="text-indigo-700 font-black">{testCounts.uniqueIdCount}</span>
+                    </span>
+                    {hiddenCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
+                        Hidden: <span className="font-black">{hiddenCount}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleOpenTestCountsSql}
+                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition"
+                      title="View D1 count and IDs SQL query"
+                    >
+                      <Terminal className="w-3.5 h-3.5 text-slate-600" />
+                      <span>Count / IDs SQL</span>
+                    </button>
+
+                    {filteredTests.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (allFilteredSelected) {
+                            const filteredSet = new Set(filteredTests.map(t => t.id));
+                            setSelectedTestIds(prev => prev.filter(id => !filteredSet.has(id)));
+                          } else {
+                            setSelectedTestIds(prev =>
+                              Array.from(new Set([...prev, ...filteredTests.map(t => t.id)]))
+                            );
+                          }
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer transition"
+                      >
+                        {allFilteredSelected ? 'Clear Selection' : 'Select All'}
+                      </button>
+                    )}
+
+                    {validSelected.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleOpenBulkTestDeleteSql}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black flex items-center gap-1 cursor-pointer transition shadow-2xs"
+                      >
+                        <Database className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Copy Delete SQL ({validSelected.length})</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             {filteredTests.length === 0 ? (
               <div className="text-center py-16 bg-white rounded-3xl border border-slate-200 p-8 space-y-3">
                 <BookOpen className="w-12 h-12 text-slate-300 mx-auto" />
@@ -4538,6 +4681,8 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredTests.map((test) => {
                   const isSelected = selectedTest?.id === test.id;
+                  const isHidden = isMockTestHidden(test);
+                  const isCheckedForSql = selectedTestIds.includes(test.id);
                   const isFree = test.isFree || test.price === 0;
                   const testAttempts = attempts.filter(a => a.testId === test.id);
                   const questionsInTest = getStoredMockQuestions(test.id);
@@ -4545,14 +4690,27 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
                   return (
                     <div
                       key={test.id}
-                      className={`bg-white rounded-3xl border-2 p-5 transition-all shadow-2xs flex flex-col justify-between ${
-                        isSelected ? 'border-blue-600 ring-2 ring-blue-100' : 'border-slate-200 hover:border-slate-300'
+                      className={`rounded-3xl border-2 p-5 transition-all shadow-2xs flex flex-col justify-between ${
+                        isHidden
+                          ? 'bg-slate-50/90 border-dashed border-amber-300 opacity-90'
+                          : isCheckedForSql
+                          ? 'bg-blue-50/30 border-blue-500'
+                          : isSelected
+                          ? 'bg-white border-blue-600 ring-2 ring-blue-100'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
                       }`}
                     >
                       <div>
-                        {/* Top Tag Row: Test Index Tag, Folder link, Date, Status */}
+                        {/* Top Tag Row: Checkbox, Test Index Tag, Folder link, Date, Status */}
                         <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                           <div className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={isCheckedForSql}
+                              onChange={() => toggleTestSelection(test.id)}
+                              className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                              aria-label={`Select ${test.title} for bulk D1 SQL`}
+                            />
                             {/* Test Index Tag */}
                             <span className="text-xs font-black text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-lg font-mono">
                               {test.code || test.testNumber || '#01'}
@@ -4574,7 +4732,13 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
                             </span>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {/* Hidden Badge */}
+                            {isHidden && (
+                              <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                                HIDDEN
+                              </span>
+                            )}
                             {/* Status badge */}
                             <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${
                               test.status === 'published' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'
@@ -4753,6 +4917,31 @@ export const AdminMockTestManager: React.FC<AdminMockTestManagerProps> = ({
                             title="Duplicate Test"
                           >
                             <Copy className="w-3.5 h-3.5" />
+                          </button>
+
+                          {/* Hide / Unhide Test */}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleHideTest(test)}
+                            className={`px-2 py-1.5 rounded-lg cursor-pointer transition flex items-center gap-1 font-bold text-xs ${
+                              isHidden
+                                ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700'
+                                : 'hover:bg-amber-50 text-amber-700'
+                            }`}
+                            title={isHidden ? 'Unhide Test (show to students)' : 'Hide Test (keep in DB, hide from students)'}
+                          >
+                            {isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                            <span className="hidden sm:inline">{isHidden ? 'Unhide' : 'Hide'}</span>
+                          </button>
+
+                          {/* View D1 Delete SQL */}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTestDeleteSql(test)}
+                            className="p-1.5 hover:bg-slate-100 text-slate-600 rounded-lg cursor-pointer transition"
+                            title="View D1 Delete SQL"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
                           </button>
 
                           {/* Edit Test */}
@@ -9581,6 +9770,8 @@ or continuous: A B C D A B C D...`}
           <span>{adminToast}</span>
         </div>
       )}
+
+      <AdminD1SqlModal state={d1SqlModal} onClose={() => setD1SqlModal(null)} />
     </div>
   );
 };

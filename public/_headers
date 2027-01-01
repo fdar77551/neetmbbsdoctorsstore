@@ -11,6 +11,9 @@
 /favicon.ico
   Cache-Control: public, max-age=604800
 
+/favicon-16x16.png
+  Cache-Control: public, max-age=604800
+
 /favicon-32x32.png
   Cache-Control: public, max-age=604800
 

@@ -13,7 +13,11 @@ export type ActiveNavScreen =
   | 'mock-tests'
   | 'mock-test-cbt'
   | 'mock-test-result'
-  | 'neet-full-course';
+  | 'neet-full-course'
+  | 'notifications'
+  | 'updates'
+  | 'contact'
+  | 'about';
 
 interface BottomNavigationProps {
   currentScreen: ActiveNavScreen;

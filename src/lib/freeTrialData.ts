@@ -37,6 +37,36 @@ export const DEFAULT_SEO_CONFIG: SeoConfig = {
 
 const POPUP_SESSION_KEY = 'neetmbbs_free_trial_seen_session_v2';
 const POPUP_DAILY_KEY = 'neetmbbs_free_trial_seen_day_v2';
+const POPUP_WINDOW_KEY = 'neetmbbs_free_trial_seen_24h_v3';
+const POPUP_EVER_KEY = 'neetmbbs_free_trial_seen_ever_v3';
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+function readPopupTimestamps(stamp: string): number[] {
+  try {
+    const raw = localStorage.getItem(POPUP_WINDOW_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed?.[stamp]) ? parsed[stamp] : [];
+    const cutoff = Date.now() - TWENTY_FOUR_HOURS_MS;
+    return list.filter((ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts > cutoff);
+  } catch {
+    return [];
+  }
+}
+
+function writePopupTimestamp(stamp: string, ts: number): void {
+  try {
+    const raw = localStorage.getItem(POPUP_WINDOW_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const store = parsed && typeof parsed === 'object' ? parsed : {};
+    const cutoff = ts - TWENTY_FOUR_HOURS_MS;
+    const current = Array.isArray(store[stamp])
+      ? store[stamp].filter((t: unknown): t is number => typeof t === 'number' && Number.isFinite(t) && t > cutoff)
+      : [];
+    store[stamp] = [...current, ts];
+    localStorage.setItem(POPUP_WINDOW_KEY, JSON.stringify(store));
+  } catch {}
+}
 
 // Lightweight in-memory diagnostics for Admin Health Check panel
 let failedApiRequestsCount = 0;
@@ -441,11 +471,14 @@ export function shouldShowFreeTrialPopup(config: FreeTrialConfig | null, screen:
   if (typeof window === 'undefined') return false;
 
   const freq = config.frequency || 'once_per_session';
-  const today = new Date().toISOString().slice(0, 10);
   const stamp = `${config.selectedTestId || 'none'}:${config.updatedAt || 'v1'}`;
 
+  if (freq === 'always') {
+    return true;
+  }
+
   // Even on 'every_visit', don't spam on every Home <-> Mock Tests switch inside the same tab load
-  if (freq === 'every_visit') {
+  if (freq === 'every_visit' || freq === 'once_per_session') {
     try {
       return sessionStorage.getItem(POPUP_SESSION_KEY) !== stamp;
     } catch {
@@ -453,20 +486,25 @@ export function shouldShowFreeTrialPopup(config: FreeTrialConfig | null, screen:
     }
   }
 
-  if (freq === 'once_per_session') {
+  if (freq === 'once_ever') {
     try {
-      return sessionStorage.getItem(POPUP_SESSION_KEY) !== stamp;
+      return localStorage.getItem(POPUP_EVER_KEY) !== stamp;
     } catch {
       return true;
     }
   }
 
   if (freq === 'once_per_day') {
-    try {
-      return localStorage.getItem(POPUP_DAILY_KEY) !== `${stamp}:${today}`;
-    } catch {
-      return true;
-    }
+    return readPopupTimestamps(stamp).length < 1;
+  }
+
+  if (freq === 'twice_per_24h') {
+    return readPopupTimestamps(stamp).length < 2;
+  }
+
+  if (freq === 'custom') {
+    const maxShows = Math.max(1, Math.min(50, Math.floor(Number(config.maxShowsPer24h) || 1)));
+    return readPopupTimestamps(stamp).length < maxShows;
   }
 
   void screen;
@@ -477,16 +515,32 @@ export function markFreeTrialPopupDismissed(config: FreeTrialConfig): void {
   if (typeof window === 'undefined') return;
   const stamp = `${config.selectedTestId || 'none'}:${config.updatedAt || 'v1'}`;
   const today = new Date().toISOString().slice(0, 10);
+  const now = Date.now();
 
-  if (config.frequency === 'once_per_day') {
-    try {
-      localStorage.setItem(POPUP_DAILY_KEY, `${stamp}:${today}`);
-    } catch {}
-  } else {
-    try {
-      sessionStorage.setItem(POPUP_SESSION_KEY, stamp);
-    } catch {}
+  if (config.frequency === 'always') {
+    return;
   }
+
+  if (config.frequency === 'once_ever') {
+    try {
+      localStorage.setItem(POPUP_EVER_KEY, stamp);
+    } catch {}
+    return;
+  }
+
+  if (config.frequency === 'once_per_day' || config.frequency === 'twice_per_24h' || config.frequency === 'custom') {
+    writePopupTimestamp(stamp, now);
+    if (config.frequency === 'once_per_day') {
+      try {
+        localStorage.setItem(POPUP_DAILY_KEY, `${stamp}:${today}`);
+      } catch {}
+    }
+    return;
+  }
+
+  try {
+    sessionStorage.setItem(POPUP_SESSION_KEY, stamp);
+  } catch {}
 }
 
 export async function fetchDatabaseAuditReport(): Promise<{ success: boolean; audit?: any; error?: string }> {

@@ -6,3 +6,7 @@ coverage/
 *.log
 .env*
 !.env.example
+.temp_render/
+.parse_jobs_cache.json
+.aistudio/
+public/assets/aistudio/Screenshot_*

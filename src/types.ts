@@ -72,7 +72,9 @@ export interface Product {
   isBestSeller?: boolean;
   isActive?: boolean;
   isPublished?: boolean;
+  isHidden?: boolean;
   isDeleted?: boolean;
+  codAvailable?: boolean; // For physical books: true by default when undefined
   status?: 'published' | 'draft' | 'inactive' | 'archived' | 'deleted';
   visibility?: 'public' | 'draft' | 'private' | 'unlisted' | 'hidden';
   shippingCost?: number; // Configurable per product (0 = Free Shipping)
@@ -526,7 +528,8 @@ export interface MockTest {
   testTypeCategory?: MockTestCategory; // Legacy / primary category slug
   categoryIds?: string[]; // Dynamic multi-category assignments
   isStandalone?: boolean; // Published independently without category listing
-  visibility?: 'public' | 'unlisted' | 'draft';
+  visibility?: 'public' | 'unlisted' | 'draft' | 'hidden';
+  isHidden?: boolean;
   sourceJobId?: string; // Back-link to Parser 2.0/3.0 job
   thumbnailUrl?: string;
   language?: 'en' | 'hi' | 'bilingual';
@@ -645,7 +648,14 @@ export interface MockTestAttempt {
   trialAttemptId?: string;
 }
 
-export type FreeTrialFrequency = 'every_visit' | 'once_per_session' | 'once_per_day';
+export type FreeTrialFrequency =
+  | 'always'
+  | 'every_visit'
+  | 'once_per_session'
+  | 'once_per_day'
+  | 'twice_per_24h'
+  | 'once_ever'
+  | 'custom';
 export type FreeTrialAttemptPolicy = 'unlimited' | 'once_per_user' | 'once_per_day';
 export type FreeTrialStatus = 'ACTIVE' | 'DISABLED' | 'TEST_UNAVAILABLE';
 
@@ -660,6 +670,7 @@ export interface FreeTrialConfig {
   bannerObjectPosition?: string;
   durationOverrideMinutes?: number | null;
   frequency: FreeTrialFrequency;
+  maxShowsPer24h?: number; // Used when frequency === 'custom'
   attemptPolicy: FreeTrialAttemptPolicy;
   status?: FreeTrialStatus;
   autoDisabled?: boolean;

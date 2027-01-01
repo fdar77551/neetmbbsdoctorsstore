@@ -620,10 +620,32 @@ export const AdminFreeTrialManager: React.FC = () => {
               onChange={(e) => setConfig((prev) => ({ ...prev, frequency: e.target.value as FreeTrialFrequency }))}
               className="w-full px-3 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
+              <option value="always">Always (every site open / refresh)</option>
               <option value="once_per_session">Once per browser session (Recommended)</option>
-              <option value="once_per_day">Once per day</option>
+              <option value="once_per_day">Once in 24 hours</option>
+              <option value="twice_per_24h">Twice in 24 hours</option>
+              <option value="once_ever">Once per user (ever)</option>
               <option value="every_visit">Once per tab visit</option>
+              <option value="custom">Custom times per 24 hours</option>
             </select>
+            {config.frequency === 'custom' && (
+              <div className="flex items-center gap-2 pt-1.5">
+                <label className="text-[11px] font-bold text-slate-600 whitespace-nowrap">
+                  Max shows per 24 hrs:
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={config.maxShowsPer24h ?? 3}
+                  onChange={(e) => {
+                    const n = Math.max(1, Math.min(50, Math.floor(Number(e.target.value) || 1)));
+                    setConfig((prev) => ({ ...prev, maxShowsPer24h: n }));
+                  }}
+                  className="w-20 px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-black text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+            )}
           </div>
 
           <div className="space-y-1">

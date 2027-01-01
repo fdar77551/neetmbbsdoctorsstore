@@ -55,9 +55,12 @@ import {
   Key,
   Database,
   Crown,
-  FolderOpen
+  FolderOpen,
+  Terminal
 } from 'lucide-react';
 import { AdminRazorpaySettingsCard } from './AdminRazorpaySettingsCard';
+import { AdminD1SqlModal, AdminD1SqlModalState } from './AdminD1SqlModal';
+import { buildD1BulkDeleteSql, buildD1CountAndIdsSql, buildD1SingleDeleteSql, computeIdCounts } from '../lib/d1SqlHelper';
 import { Product, Order, UserProfile, ProductType, OrderStatus, BannerSlide, SupportMessage, StoreConfig, NeetSubject, NeetMaterialType, UserNeetPass, NeetPassPlan, NeetPassSubjectKey, CloudflareR2Config, MockTest, MockQuestion, MockTestType } from '../types';
 import { 
   addProduct, 
@@ -520,6 +523,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [reviewsCount, setReviewsCount] = useState<number>(850);
   const [shippingCost, setShippingCost] = useState<number>(0);
   const [isFreeShipping, setIsFreeShipping] = useState<boolean>(true);
+  const [codAvailable, setCodAvailable] = useState<boolean>(true);
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
+  const [togglingHideProductId, setTogglingHideProductId] = useState<string | null>(null);
+  const [d1SqlModal, setD1SqlModal] = useState<AdminD1SqlModalState | null>(null);
   const [coverImage, setCoverImage] = useState('');
   const [pdfUrl, setPdfUrl] = useState('');
   const [description, setDescription] = useState('');
@@ -1302,6 +1309,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       reviewsCount: Number(reviewsCount) || 100,
       shippingCost: isFreeShipping ? 0 : (Number(shippingCost) || 0),
       isFreeShipping: isFreeShipping || Number(shippingCost) === 0,
+      codAvailable: type === 'book' ? codAvailable : false,
       coverImage: coverImage.trim() || '',
       sampleImages: sampleImages.filter(Boolean),
       pdfUrl: type === 'pdf' ? (pdfUrl || 'https://raw.githubusercontent.com/ncertify-neet/sample-notes/main/sample.pdf') : undefined,
@@ -1315,9 +1323,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       edition: '2026 Latest Edition',
       language: 'English',
       inStock: existingProduct?.inStock !== false,
+      isHidden: existingProduct?.isHidden === true,
       isActive: existingProduct?.isActive !== false,
       isPublished: existingProduct?.isPublished !== false,
       status: existingProduct?.status || 'published',
+      visibility: existingProduct?.visibility || (existingProduct?.isHidden ? 'hidden' : 'public'),
       createdAt: existingProduct?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -1420,6 +1430,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setReviewsCount(product.reviewsCount ?? 850);
     setShippingCost(product.shippingCost ?? 0);
     setIsFreeShipping(product.isFreeShipping ?? (product.shippingCost === 0 || product.shippingCost === undefined));
+    setCodAvailable(product.codAvailable !== false);
     setCoverImage(product.coverImage);
     setSampleImages(product.sampleImages || []);
     setPdfUrl(product.pdfUrl || '');
@@ -1456,6 +1467,93 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       type: 'product',
       id: productId,
       title: productTitle
+    });
+  };
+
+  const isProductHidden = (product: Product): boolean => {
+    return (
+      product.isHidden === true ||
+      product.visibility === 'hidden' ||
+      product.isActive === false ||
+      product.isPublished === false ||
+      product.status === 'inactive'
+    );
+  };
+
+  const handleToggleHideProduct = async (product: Product) => {
+    const currentlyHidden = isProductHidden(product);
+    const nextHidden = !currentlyHidden;
+    setTogglingHideProductId(product.id);
+    setProductSyncFeedback(null);
+    try {
+      const updatedProduct: Product = {
+        ...product,
+        isHidden: nextHidden,
+        isActive: !nextHidden,
+        isPublished: !nextHidden,
+        visibility: nextHidden ? 'hidden' : 'public',
+        status: nextHidden ? 'inactive' : 'published',
+        updatedAt: new Date().toISOString()
+      };
+      const result = await updateProduct(updatedProduct);
+      if (result.success) {
+        setProductSyncFeedback({
+          type: 'success',
+          message: nextHidden
+            ? `"${product.title}" is now HIDDEN from the public storefront (safe in database).`
+            : `"${product.title}" is now VISIBLE on the public storefront.`
+        });
+      } else {
+        setProductSyncFeedback({
+          type: 'error',
+          message: `Failed to update visibility for "${product.title}": ${result.error || 'Server error'}`
+        });
+      }
+    } catch (err: any) {
+      setProductSyncFeedback({
+        type: 'error',
+        message: err?.message || 'Failed to update product visibility.'
+      });
+    } finally {
+      setTogglingHideProductId(null);
+    }
+  };
+
+  const toggleProductSelection = (productId: string) => {
+    setSelectedProductIds(prev =>
+      prev.includes(productId) ? prev.filter(id => id !== productId) : [...prev, productId]
+    );
+  };
+
+  const handleOpenProductDeleteSql = (product: Product) => {
+    setD1SqlModal({
+      title: 'D1 Delete SQL (Single Product)',
+      subtitle: product.title,
+      countLabel: `ID: ${product.id}`,
+      sql: buildD1SingleDeleteSql('products', product.id),
+      dangerNote: 'Running this query in Cloudflare D1 Console permanently deletes this row from the products table.'
+    });
+  };
+
+  const handleOpenBulkProductDeleteSql = () => {
+    const validIds = selectedProductIds.filter(id => cleanProducts.some(p => p.id === id));
+    if (validIds.length === 0) return;
+    setD1SqlModal({
+      title: `D1 Bulk Delete SQL (${validIds.length} Product${validIds.length > 1 ? 's' : ''})`,
+      subtitle: 'Selected products ready for Cloudflare D1 Console',
+      countLabel: `${validIds.length} ID${validIds.length > 1 ? 's' : ''} selected`,
+      sql: buildD1BulkDeleteSql('products', validIds),
+      dangerNote: 'Review the selected IDs carefully before executing this DELETE query in Cloudflare D1.'
+    });
+  };
+
+  const handleOpenProductCountsSql = () => {
+    const counts = computeIdCounts(cleanProducts);
+    setD1SqlModal({
+      title: 'D1 Products Count & IDs Query',
+      subtitle: `Current view: ${counts.totalCount} products • ${counts.uniqueIdCount} unique IDs`,
+      countLabel: `Products: ${counts.totalCount} | Unique IDs: ${counts.uniqueIdCount}`,
+      sql: buildD1CountAndIdsSql('products')
     });
   };
 
@@ -2487,6 +2585,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   setEditingProductId(null);
                   setTitle('');
                   setCoverImage('');
+                  setCodAvailable(true);
                   setProductSyncFeedback(null);
                   setIsAddingProduct(!isAddingProduct);
                 }}
@@ -2497,6 +2596,70 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </button>
             </div>
           </div>
+
+          {/* D1 Products Count, IDs Count & Bulk Delete SQL Bar */}
+          {(() => {
+            const prodCounts = computeIdCounts(cleanProducts);
+            const hiddenCount = cleanProducts.filter(isProductHidden).length;
+            const visibleCount = cleanProducts.length - hiddenCount;
+            const validSelected = selectedProductIds.filter(id => cleanProducts.some(p => p.id === id));
+            const allSelected = cleanProducts.length > 0 && validSelected.length === cleanProducts.length;
+            return (
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                  <span className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-slate-800">
+                    Products: <span className="text-blue-700 font-black">{prodCounts.totalCount}</span>
+                  </span>
+                  <span className="px-2 py-1 rounded-lg bg-white border border-slate-200 text-slate-800">
+                    IDs Count: <span className="text-indigo-700 font-black">{prodCounts.uniqueIdCount}</span>
+                  </span>
+                  <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">
+                    Public: <span className="font-black">{visibleCount}</span>
+                  </span>
+                  {hiddenCount > 0 && (
+                    <span className="px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
+                      Hidden: <span className="font-black">{hiddenCount}</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleOpenProductCountsSql}
+                    className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition"
+                    title="View D1 count and IDs SQL query"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Count / IDs SQL</span>
+                  </button>
+
+                  {cleanProducts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedProductIds(allSelected ? [] : cleanProducts.map(p => p.id))
+                      }
+                      className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer transition"
+                    >
+                      {allSelected ? 'Clear Selection' : 'Select All'}
+                    </button>
+                  )}
+
+                  {validSelected.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleOpenBulkProductDeleteSql}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-black flex items-center gap-1 cursor-pointer transition shadow-2xs"
+                    >
+                      <Database className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Copy Delete SQL ({validSelected.length})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {productSyncFeedback && (
             <div
@@ -2809,6 +2972,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Cash on Delivery (COD) Toggle for Physical Books */}
+              {type === 'book' && (
+                <div className="p-3 bg-amber-50/70 rounded-2xl border border-amber-200 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <label className="text-[11px] font-black text-amber-950 flex items-center gap-1.5">
+                      <Banknote className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      <span>Cash on Delivery (COD) Available</span>
+                    </label>
+                    <p className="text-[10px] text-amber-800 mt-0.5 leading-snug">
+                      {codAvailable
+                        ? 'Customers can pay cash/UPI on delivery for this physical book.'
+                        : 'Prepaid only — Cash on Delivery will be disabled when this book is in the cart.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={codAvailable}
+                    onClick={() => setCodAvailable(prev => !prev)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition cursor-pointer ${
+                      codAvailable ? 'bg-emerald-600' : 'bg-slate-300'
+                    }`}
+                    title={codAvailable ? 'Disable COD for this book' : 'Enable COD for this book'}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                        codAvailable ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              )}
 
               {/* Cloudflare R2 Upload Cover Image & Sample Image Selector */}
               <div className="space-y-2.5 p-3 bg-blue-50/50 rounded-2xl border border-blue-100">
@@ -3152,11 +3348,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           ) : (
             <div className="space-y-2">
               {cleanProducts.map((item) => {
+                const hidden = isProductHidden(item);
+                const checked = selectedProductIds.includes(item.id);
+                const isToggling = togglingHideProductId === item.id;
+                const codOff = item.type === 'book' && item.codAvailable === false;
                 return (
                   <div
                     key={item.id}
-                    className="bg-white p-2.5 rounded-xl border border-slate-100 shadow-2xs flex items-center gap-3"
+                    className={`p-2.5 rounded-xl border shadow-2xs flex items-center gap-2.5 transition ${
+                      hidden
+                        ? 'bg-slate-50/90 border-dashed border-amber-300 opacity-85'
+                        : checked
+                        ? 'bg-blue-50/40 border-blue-400'
+                        : 'bg-white border-slate-100'
+                    }`}
                   >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleProductSelection(item.id)}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                      aria-label={`Select ${item.title} for bulk D1 SQL`}
+                    />
                     <div className="w-11 h-14 shrink-0 rounded-lg overflow-hidden bg-slate-100 border border-slate-200 flex items-center justify-center shadow-2xs">
                       {item.coverImage && !catalogImgErrors[item.id] ? (
                         <img 
@@ -3188,15 +3401,58 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       )}
                     </div>
                     <div className="flex-1 min-w-0">
-                      <h4 className="text-xs font-bold text-slate-900 truncate">
-                        {item.title}
-                      </h4>
-                      <p className="text-[10px] text-slate-500 mt-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <h4 className="text-xs font-bold text-slate-900 truncate">
+                          {item.title}
+                        </h4>
+                        {hidden && (
+                          <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 shrink-0">
+                            Hidden
+                          </span>
+                        )}
+                        {codOff && (
+                          <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 shrink-0">
+                            COD Off
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-0.5 truncate">
                         {item.type === 'pdf' ? '⚡ PDF' : '📖 Book'} • <span className="font-bold text-blue-600">₹{item.price}</span> • {item.category}
                       </p>
+                      <p className="text-[9px] font-mono text-slate-400 truncate mt-0.5">
+                        ID: {item.id}
+                      </p>
                     </div>
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-0.5 shrink-0 flex-wrap justify-end">
                       <button
+                        type="button"
+                        onClick={() => handleOpenProductDeleteSql(item)}
+                        className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+                        title="View D1 Delete SQL"
+                      >
+                        <Terminal className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isToggling}
+                        onClick={() => handleToggleHideProduct(item)}
+                        className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 ${
+                          hidden
+                            ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                            : 'text-amber-700 hover:bg-amber-50'
+                        }`}
+                        title={hidden ? 'Unhide product (show on store)' : 'Hide product (keep in DB, hide from store)'}
+                      >
+                        {isToggling ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : hidden ? (
+                          <Eye className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => handleEditProductClick(item)}
                         className="p-1.5 text-slate-600 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition cursor-pointer"
                         title="Edit"
@@ -3204,6 +3460,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
                       <button
+                        type="button"
                         onClick={() => handleDeleteProduct(item.id, item.title)}
                         className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition cursor-pointer"
                         title="Delete"
@@ -7137,6 +7394,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             <span>Preview</span>
                           </button>
 
+                          {/* Hide / Unhide Item */}
+                          <button
+                            type="button"
+                            disabled={togglingHideProductId === product.id}
+                            onClick={() => handleToggleHideProduct(product)}
+                            className={`p-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 ${
+                              isProductHidden(product)
+                                ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100'
+                                : 'text-amber-700 hover:bg-amber-50'
+                            }`}
+                            title={isProductHidden(product) ? 'Unhide Material' : 'Hide Material from Store'}
+                          >
+                            {isProductHidden(product) ? (
+                              <Eye className="w-3.5 h-3.5" />
+                            ) : (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+
+                          {/* View D1 Delete SQL */}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenProductDeleteSql(product)}
+                            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition cursor-pointer"
+                            title="View D1 Delete SQL"
+                          >
+                            <Terminal className="w-3.5 h-3.5" />
+                          </button>
+
                           {/* Delete Item */}
                           <button
                             type="button"
@@ -7373,6 +7659,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           onCancel={() => setDeleteTarget(null)}
         />
       )}
+      <AdminD1SqlModal state={d1SqlModal} onClose={() => setD1SqlModal(null)} />
     </div>
   );
 };

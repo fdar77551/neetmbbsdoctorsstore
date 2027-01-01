@@ -532,9 +532,11 @@ export const MockTestsListingView: React.FC<MockTestsListingViewProps> = ({
     }
   };
 
-  // Only published & non-draft tests in student view
+  // Only published, non-draft & non-hidden tests in student view
   const publishedTests = useMemo(() => {
-    return tests.filter(t => t.status === 'published' && t.visibility !== 'draft');
+    return tests.filter(
+      t => t.status === 'published' && t.visibility !== 'draft' && t.visibility !== 'hidden' && t.isHidden !== true
+    );
   }, [tests]);
 
   // Publicly listable tests (excludes 'unlisted' tests which are accessible via direct link or Purchased tab)

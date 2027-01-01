@@ -35,17 +35,11 @@ export const HomeHeroSection: React.FC<HomeHeroSectionProps> = ({
             </div>
 
             {/* Main Triple-Line Headline */}
-            <div className="space-y-0 sm:space-y-0.5">
-              <h1 className="text-[17px] sm:text-2xl md:text-3xl lg:text-4xl font-black text-slate-900 font-['Outfit',sans-serif] tracking-tight leading-[1.12]">
-                Prepare Smarter.
-              </h1>
-              <h2 className="text-[17px] sm:text-2xl md:text-3xl lg:text-4xl font-black text-blue-600 font-['Outfit',sans-serif] tracking-tight leading-[1.12]">
-                Practice Better.
-              </h2>
-              <h2 className="text-[17px] sm:text-2xl md:text-3xl lg:text-4xl font-black text-slate-900 font-['Outfit',sans-serif] tracking-tight leading-[1.12]">
-                Achieve Your NEET Goal.
-              </h2>
-            </div>
+            <h1 className="space-y-0 sm:space-y-0.5 text-[17px] sm:text-2xl md:text-3xl lg:text-4xl font-black font-['Outfit',sans-serif] tracking-tight leading-[1.12]">
+              <span className="block text-slate-900">Prepare Smarter.</span>
+              <span className="block text-blue-600">Practice Better.</span>
+              <span className="block text-slate-900">Achieve Your NEET Goal.</span>
+            </h1>
 
             {/* Subtext description */}
             <p className="text-[10px] sm:text-xs md:text-sm text-slate-600 font-normal leading-tight sm:leading-relaxed line-clamp-2 sm:line-clamp-none max-w-xs sm:max-w-lg">
