@@ -5503,33 +5503,36 @@ export default {
         `<meta name="twitter:image" content="${escapeHtmlAttr(seo.ogImage)}" />`
       );
 
-      // Inject rich, route-specific semantic HTML inside #seo-ssr-shell so Googlebot
-      // reads actual heading, copy, and internal links immediately without waiting for JS.
-      const ssrNavHtml = [
-        '<nav aria-label="Main navigation">',
-        '  <h2>Explore NEET MBBS Doctors</h2>',
-        '  <ul>',
-        '    <li><a href="/">Home</a> – Online NEET preparation portal.</li>',
-        '    <li><a href="/mock-tests">Mock Tests</a> – Chapter-wise, subject-wise and full syllabus NEET CBT mock tests.</li>',
-        '    <li><a href="/courses">Courses</a> – Structured NEET Class 11 and Class 12 online courses.</li>',
-        '    <li><a href="/study-materials">Study Materials &amp; PDFs</a> – NCERT PDF notes, short notes and revision materials.</li>',
-        '    <li><a href="/products">Physical Books</a> – Printed NEET books and question banks.</li>',
-        '    <li><a href="/login">Login</a> – Student login and registration.</li>',
-        '    <li><a href="/about">About Us</a> – Learn about NEET MBBS Doctors.</li>',
-        '    <li><a href="/contact">Contact Us</a> – Direct helpline and student support.</li>',
-        '    <li><a href="/notifications">Notifications</a> – Announcements and new test releases.</li>',
-        '    <li><a href="/updates">Latest Updates</a> – Recently added tests, notes and books.</li>',
-        '  </ul>',
-        '</nav>'
-      ].join('\n        ');
-      const ssrBodyHtml = `<div id="seo-ssr-shell" class="max-w-4xl mx-auto p-6 bg-white text-slate-900">\n        <header>\n          <h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>\n        </header>\n        ${ssrNavHtml}\n      </div>`;
-      if (/<div id="seo-ssr-shell"[\s\S]*?<\/div>/i.test(html)) {
-        html = html.replace(/<div id="seo-ssr-shell"[\s\S]*?<\/div>/i, ssrBodyHtml);
-      } else {
-        html = html.replace(
-          /<h1>[\s\S]*?<\/h1>\s*<p>[\s\S]*?<\/p>/i,
-          `<h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>\n          <p>${escapeHtmlAttr(seo.description)}</p>`
-        );
+      // Never inject plain-text SEO HTML into #root (it flashes visibly before React mounts).
+      // Instead, keep the branded #app-boot-loader inside #root and update only <noscript id="seo-noscript">
+      // with route-specific semantic content for non-JS clients.
+      const isNoIndexRoute = seo.robots.startsWith('noindex');
+      const noscriptInner = isNoIndexRoute
+        ? `<div style="max-width:720px;margin:24px auto;padding:24px;background:#ffffff;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;border-radius:12px;border:1px solid #e2e8f0;">
+        <h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>
+        <p>${escapeHtmlAttr(seo.description)} Please enable JavaScript to continue.</p>
+      </div>`
+        : `<div style="max-width:720px;margin:24px auto;padding:24px;background:#ffffff;color:#0f172a;font-family:system-ui,-apple-system,sans-serif;border-radius:12px;border:1px solid #e2e8f0;">
+        <h1>${escapeHtmlAttr(seo.noscriptHeading || seo.title)}</h1>
+        <p>${escapeHtmlAttr(seo.description)}</p>
+        <nav aria-label="Main navigation">
+          <ul>
+            <li><a href="/">Home</a> – Online NEET preparation portal.</li>
+            <li><a href="/mock-tests">Mock Tests</a> – Chapter-wise, subject-wise and full syllabus NEET CBT mock tests.</li>
+            <li><a href="/courses">Courses</a> – Structured NEET Class 11 and Class 12 online courses.</li>
+            <li><a href="/study-materials">Study Materials &amp; PDFs</a> – NCERT PDF notes, short notes and revision materials.</li>
+            <li><a href="/products">Physical Books</a> – Printed NEET books and question banks.</li>
+            <li><a href="/login">Login</a> – Student login and registration.</li>
+            <li><a href="/about">About Us</a> – Learn about NEET MBBS Doctors.</li>
+            <li><a href="/contact">Contact Us</a> – Direct helpline and student support.</li>
+            <li><a href="/notifications">Notifications</a> – Announcements and new test releases.</li>
+            <li><a href="/updates">Latest Updates</a> – Recently added tests, notes and books.</li>
+          </ul>
+        </nav>
+      </div>`;
+      const noscriptBlock = `<noscript id="seo-noscript">\n      ${noscriptInner}\n    </noscript>`;
+      if (/<noscript\s+id="seo-noscript">[\s\S]*?<\/noscript>/i.test(html)) {
+        html = html.replace(/<noscript\s+id="seo-noscript">[\s\S]*?<\/noscript>/i, noscriptBlock);
       }
 
       const safeGsc = extractSafeGscToken(seoDefaults.gscVerificationCode || '');
